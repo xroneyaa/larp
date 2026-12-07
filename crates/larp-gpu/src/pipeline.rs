@@ -66,6 +66,9 @@ pub(crate) struct Shader {
     quad: OnceLock<Option<Translated>>,
     /// A mesh program lowered to compute ([`Shader::mesh_emu_translated`]).
     emu: OnceLock<Option<Translated>>,
+    /// A compute program the stand-in for the indirect light follows
+    /// (`crate::ambient`).
+    pub(crate) ambient: Option<crate::ambient::Role>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -115,6 +118,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 emu: OnceLock::new(),
+                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
             })
         })
         .clone()
@@ -428,6 +432,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         quad: OnceLock::new(),
         emu: OnceLock::new(),
+        ambient: None,
     }))
 }
 
