@@ -79,6 +79,12 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
         // And whether pixel programs read barycentrics from inputs of ours.
         hash.update(&[u8::from(larp_shader::emit::barycentrics_emulated())]);
+        // And a host without inline ray queries (`crate::rt::inline_rt`), whose programs keep
+        // their walks and miss every node: hashed only then, so the translations a host with
+        // them cached stay its own.
+        if !larp_shader::emit::host_inline_rt() {
+            hash.update(b"no host inline ray queries");
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

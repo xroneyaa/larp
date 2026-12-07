@@ -3270,6 +3270,9 @@ fn create() -> windows::core::Result<Host> {
         let emulate = barycentrics_emulation(barycentrics, switch.as_deref());
         tracing::info!(supported = ?barycentrics, emulated = emulate, "host device: barycentrics");
         larp_shader::emit::set_emulate_barycentrics(emulate);
+        // Inline ray queries (DXR tier 1.1), or every ray of the title's walks misses
+        // (`crate::rt::inline_rt`): known before any program is translated.
+        larp_shader::emit::set_host_inline_rt(crate::rt::inline_rt(&device));
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

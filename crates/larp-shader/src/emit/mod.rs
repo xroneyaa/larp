@@ -128,8 +128,9 @@ pub use mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshMode, MeshOutput, unpack
 pub use sampler::StaticSampler;
 pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use lower::{
-    EMULATED_BARYCENTRICS, EMULATED_CORNER, barycentrics_emulated, host_float_bits, host_nvidia,
-    host_uses_wave32, movrels_chain, set_emulate_barycentrics, set_host_max_wave,
+    EMULATED_BARYCENTRICS, EMULATED_CORNER, barycentrics_emulated, host_float_bits, host_inline_rt,
+    host_nvidia, host_uses_wave32, movrels_chain, set_emulate_barycentrics, set_host_inline_rt,
+    set_host_max_wave,
     set_host_nvidia,
 };
 pub use rect::rect_list_gs;
@@ -343,8 +344,10 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
-    // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
+    // form does not translate, or on a host without inline ray queries ([`host_inline_rt`]).
+    if host_inline_rt()
+        && let Some(q) = sites::substituted(&c, &native, &p)
+    {
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
