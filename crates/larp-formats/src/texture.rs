@@ -1012,15 +1012,16 @@ impl Layout {
             }
         };
 
-        // A large detile (a 2K/4K mip 0, or a 3D mip of many slices; 8 MiB
-        // or more) is split into up to 4 bands of macro-tile rows across all
-        // its slices: each band writes its own rows of the linear copy. The
-        // caller runs one band and helper threads the others, as many as
-        // the process-wide budget has free ([`Helpers`]). Smaller ones, and
-        // tiling (which writes the tiled copy, where bands interleave), run
-        // inline: at 1-4 MiB (2K R8, 1K BC7 4KB_S) starting the threads
-        // cost more than the copy.
-        const PARALLEL_MIN_BYTES: usize = 8 << 20;
+        // A large detile (a 4K mip 0 of 4 bytes a texel or a block of 16, or
+        // a 3D mip of many slices; 16 MiB or more) is split into up to 4
+        // bands of macro-tile rows across all its slices: each band writes
+        // its own rows of the linear copy. The caller runs one band and
+        // helper threads the others, as many as the process-wide budget has
+        // free ([`Helpers`]). Smaller ones, and tiling (which writes the
+        // tiled copy, where bands interleave), run inline: at 8 MiB (4K BC1)
+        // a large-cache desktop CPU detiles in ~0.2 ms, less than starting
+        // and joining the threads costs (+43% measured on a 5950X).
+        const PARALLEL_MIN_BYTES: usize = 16 << 20;
         let units = depth as usize * tile_rows;
         let unit_at = |u: usize| (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;
         let total = depth as usize * m.height as usize * bytes;
@@ -1093,6 +1094,10 @@ impl<'a> Helpers<'a> {
     /// Up to `want` helpers, as many as are free now (none if none are):
     /// a detile that finds the budget spent runs its bands inline.
     fn take(busy: &'a AtomicUsize, want: usize) -> Self {
+        // (A detile run inline does not touch the shared counter.)
+        if want == 0 {
+            return Helpers(0, busy);
+        }
         let mut now = busy.load(Ordering::Relaxed);
         loop {
             let n = want.min(DETILE_HELPERS.saturating_sub(now));
@@ -1765,7 +1770,7 @@ mod tests {
         );
     }
 
-    /// A 2D mip 0 of 8 MiB: detiled in bands of macro-tile rows on several
+    /// A 2D mip 0 of 16 MiB: detiled in bands of macro-tile rows on several
     /// threads, with and without padding between rows.
     #[test]
     fn detile_of_a_large_mip_bands_its_tile_rows() {
@@ -1774,7 +1779,7 @@ mod tests {
                 Desc {
                     dimension: Dimension::Tex2d,
                     width: 2048,
-                    height: 1024,
+                    height: 2048,
                     depth: 1,
                     mips: 1,
                     element_bytes: 4,
@@ -1800,7 +1805,7 @@ mod tests {
                     dimension: Dimension::Tex3d,
                     width: 256,
                     height: 256,
-                    depth: 32,
+                    depth: 64,
                     mips: 1,
                     element_bytes: 4,
                     block: 1,
@@ -1864,7 +1869,7 @@ mod tests {
                         Desc {
                             dimension: Dimension::Tex2d,
                             width: 2048,
-                            height: 1024,
+                            height: 2048,
                             depth: 1,
                             mips: 1,
                             element_bytes: 4,
