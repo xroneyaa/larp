@@ -167,7 +167,10 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
 static LIVE: AtomicBool = AtomicBool::new(false);
-/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
+/// The key of the option the LOD scale's hold follows (`object_detail_distance`
+/// since #2309).
+const LOD_KEY: &str = "object_detail_distance";
+/// The world LOD scale the `object_detail_distance` option asked for, as f32 bits (`0` =
 /// nothing asked): the title's LOD start-up stores 1.0 over it and a
 /// subsystem init 0.0, and its per-frame consumer divides by it, so
 /// [`lod_scale_once`] puts the asked value back.
@@ -1192,6 +1195,11 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
         };
         // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
         unsafe { put(block, o.def.target, val) };
+        if o.def.key == LOD_KEY {
+            // Hold only finite positive values: a base <= 0 is left unscaled above,
+            // and the engine consumer divides by the held global.
+            lod_want(scale.map(|_| val).filter(|v| v.is_finite() && *v > 0.0));
+        }
     }
 }
 
@@ -1229,7 +1237,7 @@ pub unsafe fn applying(block: *mut u8) {
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "object_detail_distance" {
+        if o.def.key == LOD_KEY {
             lod_want(o.written());
         }
         // SAFETY: the caller's block.
@@ -1370,6 +1378,9 @@ pub unsafe fn asking(manager: usize) {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
+            if o.def.key == LOD_KEY {
+                lod_want(pick.map(|_| v).filter(|v| v.is_finite() && *v > 0.0));
+            }
             if is_draw_scale_controlled(o.def.key) && pick.is_none() {
                 recalc_draw_scale = true;
             }
@@ -1617,40 +1628,55 @@ mod tests {
         let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
         let block = copy.as_mut_ptr().cast::<u8>();
 
-        // 50% draw scale with base cull=0.0 raises small_cull_threshold and halves lod/grass.
+        // 50% draw scale with base cull=0.0 raises small_cull_threshold, halves lod/grass, and sets LOD_WANT.
         unsafe {
             apply_draw_scale(block, &opts, Some(0.5));
             assert!((get(block, lod_def.target).unwrap() - 0.5).abs() < 1e-6);
             assert!((get(block, grass_def.target).unwrap() - 0.5).abs() < 1e-6);
             assert!((get(block, cull_def.target).unwrap() - 1.25).abs() < 1e-6);
+            assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 0.5f32.to_bits());
             // Re-applying is idempotent and leaves o.title untouched.
             apply_draw_scale(block, &opts, Some(0.5));
             assert_eq!(opts[1].title, Some(1.0));
             assert!((get(block, lod_def.target).unwrap() - 0.5).abs() < 1e-6);
+            assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 0.5f32.to_bits());
         }
+
+        // Non-positive base leaves object_detail_distance unscaled and clears LOD_WANT.
+        opts[1].title = Some(0.0);
+        unsafe {
+            apply_draw_scale(block, &opts, Some(0.5));
+            assert!((get(block, lod_def.target).unwrap() - 0.0).abs() < 1e-6);
+            assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 0);
+        }
+        opts[1].title = Some(1.0);
 
         // Base cull > 0 scales inversely for < 1.0, and stays at base for >= 1.0.
         opts[3].title = Some(1.0);
         unsafe {
             apply_draw_scale(block, &opts, Some(0.5));
             assert!((get(block, cull_def.target).unwrap() - 2.0).abs() < 1e-6);
+            assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 0.5f32.to_bits());
             apply_draw_scale(block, &opts, Some(1.25));
             assert!((get(block, lod_def.target).unwrap() - 1.25).abs() < 1e-6);
             assert!((get(block, cull_def.target).unwrap() - 1.0).abs() < 1e-6);
+            assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 1.25f32.to_bits());
         }
 
-        // Explicit object_detail_distance override wins over draw_scale while grass/cull still scale.
+        // Explicit object_detail_distance override wins over draw_scale and keeps explicit LOD_WANT.
         let lod_2x = lod_def.choices.iter().position(|c| (c.value - 2.0).abs() < 1e-6);
         opts[1].wanted = lod_2x;
         opts[1].running = lod_2x;
+        super::lod_want(Some(2.0));
         unsafe {
             put(block, lod_def.target, 2.0);
             apply_draw_scale(block, &opts, Some(0.5));
             assert!((get(block, lod_def.target).unwrap() - 2.0).abs() < 1e-6);
             assert!((get(block, grass_def.target).unwrap() - 0.5).abs() < 1e-6);
+            assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 2.0f32.to_bits());
         }
 
-        // Restoring draw_scale to None restores un-overridden fields back to base o.title.
+        // Restoring draw_scale to None restores un-overridden fields back to base o.title and clears LOD_WANT.
         opts[1].wanted = None;
         opts[1].running = None;
         unsafe {
@@ -1658,6 +1684,7 @@ mod tests {
             assert!((get(block, lod_def.target).unwrap() - 1.0).abs() < 1e-6);
             assert!((get(block, grass_def.target).unwrap() - 1.0).abs() < 1e-6);
             assert!((get(block, cull_def.target).unwrap() - 1.0).abs() < 1e-6);
+            assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 0);
         }
     }
 }
