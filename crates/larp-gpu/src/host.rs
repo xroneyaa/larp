@@ -12770,6 +12770,13 @@ impl HostList {
         self.mesh_args_held.store(true, Ordering::Relaxed);
     }
 
+    /// Takes ownership of the held mesh arguments flag when a hoisted split
+    /// moves draws to a successor list so [`HostList::end_mesh_runs`] releases
+    /// them after the draws rather than prematurely at the end of `pre`.
+    pub(crate) fn take_mesh_args_held(&self) -> bool {
+        self.mesh_args_held.swap(false, Ordering::Relaxed)
+    }
+
     /// What [`HostList::end_mesh_runs`] has counted on the list.
     pub(crate) fn mesh_runs(&self) -> u64 {
         self.mesh_runs.load(Ordering::Relaxed)
@@ -19825,5 +19832,16 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+
+    #[test]
+    fn mesh_args_held_transfers_ownership_on_split() {
+        let pre = fake_host_list().0;
+        let next = fake_host_list().0;
+        pre.hold_mesh_args();
+        assert!(pre.take_mesh_args_held());
+        assert!(!pre.take_mesh_args_held());
+        next.hold_mesh_args();
+        assert!(next.take_mesh_args_held());
     }
 }

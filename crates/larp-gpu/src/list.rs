@@ -683,7 +683,7 @@ fn split_for_mesh(this: This) {
     state.replay_split(&pre.host, host);
     crate::query::take_over(host, open);
     host.hoist_into(&pre.host);
-    state.mesh_split_done(host);
+    state.mesh_split_done(&pre.host, host);
     drop(state);
     replay_open_pix_if(list, host, crate::pix::forward_enabled());
 }

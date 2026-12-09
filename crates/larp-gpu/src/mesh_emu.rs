@@ -319,9 +319,24 @@ pub(crate) fn buffers() -> Option<&'static Buffers> {
         .as_ref()
 }
 
-/// 128 MiB, less where the card has no room.
+/// Requested output buffer size in MiB from `LARP_MESH_BUFFER_MB`, clamped to `1..=1024`.
+fn buffer_mb_override(value: Option<&std::ffi::OsStr>) -> Option<u64> {
+    let raw = value?.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().map(|mb| mb.clamp(1, 1024))
+}
+
+/// 128 MiB (or `LARP_MESH_BUFFER_MB`), less where the card has no room.
 fn output(h: &crate::host::Host) -> Option<(ID3D12Resource, u64)> {
-    [128, 64, 32, 16].into_iter().find_map(|mb| h.uav_buffer(Pool::Bind, mb << 20).map(|b| (b, mb << 20)))
+    let custom = buffer_mb_override(std::env::var_os("LARP_MESH_BUFFER_MB").as_deref());
+    let sizes: &[u64] = match custom {
+        Some(mb) => &[mb, 64, 32, 16],
+        None => &[128, 64, 32, 16],
+    };
+    sizes.iter().copied().find_map(|mb| h.uav_buffer(Pool::Bind, mb << 20).map(|b| (b, mb << 20)))
 }
 
 fn make() -> Option<Buffers> {
@@ -440,6 +455,20 @@ impl Buffers {
     /// Before the compute step: the output out of the common state.
     pub(crate) fn before_compute(&self, list: &HostList) {
         let b = transition(&self.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        // SAFETY: an open list; our buffer.
+        unsafe { list.list.ResourceBarrier(&[b]) };
+        list.keep(&self.output);
+        list.keep(&self.slot_map);
+    }
+
+    /// Before the next compute step in a regions run: the output back to writable
+    /// from the readable state left by the previous draw.
+    pub(crate) fn output_to_uav(&self, list: &HostList) {
+        let b = transition(
+            &self.output,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
         // SAFETY: an open list; our buffer.
         unsafe { list.list.ResourceBarrier(&[b]) };
         list.keep(&self.output);
@@ -586,5 +615,21 @@ impl Buffers {
         ];
         // SAFETY: an open list; our buffers.
         unsafe { list.list.ResourceBarrier(&b) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::buffer_mb_override;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn mesh_buffer_mb_override_parses_and_clamps() {
+        assert_eq!(buffer_mb_override(None), None);
+        assert_eq!(buffer_mb_override(Some(OsStr::new(" "))), None);
+        assert_eq!(buffer_mb_override(Some(OsStr::new("bad"))), None);
+        assert_eq!(buffer_mb_override(Some(OsStr::new("0"))), Some(1));
+        assert_eq!(buffer_mb_override(Some(OsStr::new("64"))), Some(64));
+        assert_eq!(buffer_mb_override(Some(OsStr::new("2048"))), Some(1024));
     }
 }

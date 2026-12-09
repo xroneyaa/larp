@@ -5613,12 +5613,17 @@ impl State {
         std::mem::take(&mut self.mesh_split)
     }
 
-    /// The title list was split for the open run (`crate::list` `split_for_mesh`): the run goes
-    /// on in `list`, whose draws wait once for the dispatches in the list before.
-    pub(crate) fn mesh_split_done(&mut self, list: &HostList) {
+    /// The title list was split for the open run (`crate::list` `split_for_mesh`): `pre`
+    /// keeps the hoisted compute dispatches (output back to UAV after slot 1's draw) and
+    /// transfers `mesh_args_held` to `list`, whose draws wait once for all dispatches in `pre`.
+    pub(crate) fn mesh_split_done(&mut self, pre: &HostList, list: &HostList) {
         let Some(run) = self.mesh_run.as_mut() else { return };
         run.rekey(list.id(), list.mesh_runs());
+        if pre.take_mesh_args_held() {
+            list.hold_mesh_args();
+        }
         if let Some(b) = crate::mesh_emu::buffers() {
+            b.output_to_uav(pre);
             b.before_draw(list);
         }
     }
@@ -5797,6 +5802,8 @@ impl State {
             if ran {
                 if !regions {
                     b.before_compute(list);
+                } else if slot > 0 {
+                    b.output_to_uav(list);
                 }
                 // SAFETY: an open list with the compute step bound; our arguments.
                 unsafe { list.list.ExecuteIndirect(&dispatch, 1, &b.args, at, None, 0) };
