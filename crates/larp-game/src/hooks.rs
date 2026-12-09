@@ -1248,6 +1248,34 @@ impl AudioMixUnlock {
     }
 }
 
+/// A few bytes of the title's code and what they become, the same length.
+#[derive(Debug, Clone, Copy)]
+pub struct BytePatch {
+    /// Offset in the image.
+    pub rva: usize,
+    /// The bytes there in the build.
+    pub old: &'static [u8],
+    /// What they become.
+    pub new: &'static [u8],
+}
+
+/// The title's own non-ray-traced fallback (`LARP_RT_FALLBACK`): every
+/// question of whether the top-level structure is present answers no before
+/// the title binds it or dispatches a ray pass, and `bvh_work` skips
+/// `XboxBvhBuilder.dll` builds, rehydrations and copies (`no-bvh`).
+/// Ported from `Carl-Llewellyn/larp` (`crashbashash/VIctory-proton`,
+/// `LloydNicholson/VIctory-Linux 5fbfbaa`, `GPL-3.0-or-later`).
+#[derive(Debug, Clone, Copy)]
+pub struct RtFallback {
+    /// `rt_tlas_present_q`'s entry made `xor eax, eax; ret`.
+    pub tlas_absent: BytePatch,
+    /// The six places (two command-list kinds each) that call
+    /// `XboxBvhBuilder.dll`'s build, rehydrate and copy, each made to take
+    /// its own early return for a count of zero (`test r, r` becomes
+    /// `xor r, r`).
+    pub bvh_work: &'static [BytePatch],
+}
+
 /// The title's spatial audio endpoint initializer (`title+0x1E7_F580` on
 /// 1.0.2.1), called from `aud_engine_init_devices_q` (`title+0x43A_EA20`)
 /// with the selected `IMMDevice*`.
@@ -1373,6 +1401,7 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    pub rt_fallback: Option<RtFallback>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1390,6 +1419,26 @@ pub struct Hooks {
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    rt_fallback: Some(RtFallback {
+        tlas_absent: BytePatch {
+            rva: 0x4FD_8550,
+            // mov edx, ecx; mov rcx, [rip + 0x354f86f]; test rcx, rcx
+            old: &[0x89, 0xCA, 0x48, 0x8B, 0x0D, 0x6F, 0xF8, 0x54, 0x03, 0x48, 0x85, 0xC9],
+            // xor eax, eax; ret (the rest stays, unreached)
+            new: &[0x31, 0xC0, 0xC3, 0x8B, 0x0D, 0x6F, 0xF8, 0x54, 0x03, 0x48, 0x85, 0xC9],
+        },
+        bvh_work: &[
+            // Builds: test esi, esi; je
+            BytePatch { rva: 0x0FE_4E7D, old: &[0x85, 0xF6, 0x0F, 0x84, 0xFB, 0x06, 0, 0], new: &[0x31, 0xF6, 0x0F, 0x84, 0xFB, 0x06, 0, 0] },
+            BytePatch { rva: 0x249_013D, old: &[0x85, 0xF6, 0x0F, 0x84, 0xFB, 0x06, 0, 0], new: &[0x31, 0xF6, 0x0F, 0x84, 0xFB, 0x06, 0, 0] },
+            // Rehydrations: test edi, edi; je
+            BytePatch { rva: 0x0EA_6C7F, old: &[0x85, 0xFF, 0x0F, 0x84, 0x40, 0x02, 0, 0], new: &[0x31, 0xFF, 0x0F, 0x84, 0x40, 0x02, 0, 0] },
+            BytePatch { rva: 0x249_0A3F, old: &[0x85, 0xFF, 0x0F, 0x84, 0x40, 0x02, 0, 0], new: &[0x31, 0xFF, 0x0F, 0x84, 0x40, 0x02, 0, 0] },
+            // Copies: test r9d, r9d; je
+            BytePatch { rva: 0x0BD_96B0, old: &[0x45, 0x85, 0xC9, 0x0F, 0x84, 0xF4, 0, 0, 0], new: &[0x45, 0x31, 0xC9, 0x0F, 0x84, 0xF4, 0, 0, 0] },
+            BytePatch { rva: 0x249_0900, old: &[0x45, 0x85, 0xC9, 0x0F, 0x84, 0xF4, 0, 0, 0], new: &[0x45, 0x31, 0xC9, 0x0F, 0x84, 0xF4, 0, 0, 0] },
+        ],
+    }),
     fence_wait: Some(FenceWait {
         wait: Function {
             rva: 0x4FB_0AD0,

@@ -229,6 +229,72 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
+/// What `LARP_RT_FALLBACK` (or automatic no-RT detection) asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RtFallbackAsked {
+    /// Leave the title as it is (`0`, `off`, or unset on a DXR tier 1.1+ host).
+    Off,
+    /// `rt_tlas_present_q` answers false (`1`, `on`).
+    Tlas,
+    /// `rt_tlas_present_q` answers false and `XboxBvhBuilder.dll` builds,
+    /// rehydrations, and copies are skipped (`no-bvh`, or unset below DXR tier 1.1).
+    NoBvh,
+}
+
+/// Resolves `LARP_RT_FALLBACK`: explicit values override; when unset, hosts
+/// without inline ray queries (`!has_inline_rt`) default to [`RtFallbackAsked::NoBvh`].
+pub(crate) fn rt_fallback_asked(value: Option<&std::ffi::OsStr>, has_inline_rt: bool) -> RtFallbackAsked {
+    match larp_core::switch::word_in("LARP_RT_FALLBACK", value, &["0", "off", "1", "on", "no-bvh"]) {
+        Some("0" | "off") => RtFallbackAsked::Off,
+        Some("1" | "on") => RtFallbackAsked::Tlas,
+        Some("no-bvh") => RtFallbackAsked::NoBvh,
+        _ if !has_inline_rt => RtFallbackAsked::NoBvh,
+        _ => RtFallbackAsked::Off,
+    }
+}
+
+/// Enables the title's own non-ray-traced lighting path (`rt_tlas_present_q` -> 0)
+/// and skips `XboxBvhBuilder.dll` builds/rehydrations/copies when requested by
+/// `LARP_RT_FALLBACK` or automatically when the host lacks DXR tier 1.1.
+/// Call after `dlss()` initializes the host device and before the title runs.
+pub fn rt_fallback(blake3_hex: &str, base: usize) {
+    let has_inline_rt = larp_gpu::has_inline_rt();
+    let asked = rt_fallback_asked(std::env::var_os("LARP_RT_FALLBACK").as_deref(), has_inline_rt);
+    if asked == RtFallbackAsked::Off {
+        return;
+    }
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rt_fallback) else {
+        tracing::warn!("LARP_RT_FALLBACK: no sites for this build; the title keeps its ray-traced lighting");
+        return;
+    };
+    let mut patches = vec![f.tlas_absent];
+    if asked == RtFallbackAsked::NoBvh {
+        patches.extend_from_slice(f.bvh_work);
+    }
+    // SAFETY: the image is mapped at `base`; each site's bytes are read.
+    let found = |p: &larp_game::hooks::BytePatch| unsafe { std::slice::from_raw_parts((base + p.rva) as *const u8, p.old.len()) };
+    if let Some(p) = patches.iter().find(|p| found(p) != p.old || p.new.len() != p.old.len()) {
+        tracing::warn!(
+            "LARP_RT_FALLBACK: title+{:#x} is {:02x?}, not the code the table names; the title keeps its ray-traced lighting",
+            p.rva,
+            found(p)
+        );
+        return;
+    }
+    for p in &patches {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, the bytes compared above, the same length; no title code
+        // runs yet.
+        if let Err(e) = unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+            panic!("LARP_RT_FALLBACK: title+{:#x} not patched after it was compared: {e}", p.rva);
+        }
+    }
+    tracing::info!(
+        "LARP_RT_FALLBACK: the title's lighting without ray tracing{} (inline_rt={has_inline_rt})",
+        if asked == RtFallbackAsked::NoBvh { ", and no BVH builds, rehydrations or copies" } else { "" }
+    );
+}
+
 /// Detours the title's spatial audio endpoint initializer
 /// (`larp_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
 /// default endpoint and fall back to a working spatial render endpoint.
@@ -3047,8 +3113,20 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fence_reached, map_upscaler_mode, should_report_audio_change};
+    use super::{RtFallbackAsked, fence_reached, map_upscaler_mode, rt_fallback_asked, should_report_audio_change};
+    use std::ffi::OsStr;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn rt_fallback_defaults_to_no_bvh_without_inline_rt_and_respects_overrides() {
+        assert_eq!(rt_fallback_asked(None, false), RtFallbackAsked::NoBvh);
+        assert_eq!(rt_fallback_asked(None, true), RtFallbackAsked::Off);
+        assert_eq!(rt_fallback_asked(Some(OsStr::new("0")), false), RtFallbackAsked::Off);
+        assert_eq!(rt_fallback_asked(Some(OsStr::new("off")), false), RtFallbackAsked::Off);
+        assert_eq!(rt_fallback_asked(Some(OsStr::new("1")), false), RtFallbackAsked::Tlas);
+        assert_eq!(rt_fallback_asked(Some(OsStr::new("on")), true), RtFallbackAsked::Tlas);
+        assert_eq!(rt_fallback_asked(Some(OsStr::new("no-bvh")), true), RtFallbackAsked::NoBvh);
+    }
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
