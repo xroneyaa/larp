@@ -472,9 +472,24 @@ const NO_RT_DEFAULTS: &[(&str, f64)] = &[
     ("rt_dynamic_shadows", 0.0),                      // off
     ("directional_screen_space_shadow_quality", 0.0), // 0
     ("shadow_soft_shadows", 0.0),                     // low
-    ("directional_shadow_quality", 3.0),              // ultra
+    ("directional_shadow_quality", 2.0),              // high (2048; power-of-two avoids NVIDIA mip bug, lighter than ultra)
     ("global_illumination_quality", 0.0),             // low
     ("reflection_quality", 0.0),                      // low
+    ("bvh_quality", 0.0),                             // low
+    ("volumetrics_quality", 0.0),                     // low
+    ("volumetrics_lighting_quality", 0.0),            // low
+    ("volumetrics_raymarch_resolution_unclamped", 0.0), // off
+    ("water_quality", 0.0),                           // low
+    ("water_lighting_quality", 0.0),                  // low
+    ("water_tessellation_quality", 0.0),              // low
+    ("water_reflection_ssr", 0.0),                    // off
+    ("subsurface_scatter_quality", 0.0),              // low
+    ("tessellation", 0.0),                            // low
+    ("tree_tessellation_enabled", 0.0),               // off
+    ("ssro_sample_count", 1.0),                       // 1
+    ("shadow_grass_shadows", 0.0),                    // low
+    ("shadow_particle_shadows", 0.0),                 // off
+    ("shadow_long_shadows", 0.0),                     // off
 ];
 
 /// `ray_tracing = off` in the settings file: run as on a card without inline ray tracing.

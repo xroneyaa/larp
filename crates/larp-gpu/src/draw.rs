@@ -4581,7 +4581,7 @@ impl State {
     /// tables at the places Victory found them, else by format and size.
     /// Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{DEPTH, LIGHT, LIGHT_FORMAT, MISS_DEPTH, MISS_LIGHT, RADIANCE, RADIANCE_FORMAT, Role};
+        use crate::ambient::{DEPTH, LIGHT, LIGHT_CB, LIGHT_FORMAT, MISS_DEPTH, MISS_LIGHT, RADIANCE, RADIANCE_FORMAT, Role};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -4626,23 +4626,25 @@ impl State {
             let desc = unsafe { host.GetDesc() };
             (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1).then_some((host, desc))
         };
-        let find = |kind: ResourceType, at: (u8, u32), fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
+        let find = |kind: ResourceType, places: &[(u8, u32)], fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
             let used = |u: &&UsedResource| u.kind == kind && u.root == RootType::Table;
-            let usual = t.used.iter().filter(used).any(|u| (u.slot, u.table_offset_dwords) == at);
-            usual
-                .then(|| entry(at))
-                .flatten()
-                .filter(|(_, d)| fits(d))
+            places
+                .iter()
+                .copied()
+                .find_map(|at| {
+                    let usual = t.used.iter().filter(used).any(|u| (u.slot, u.table_offset_dwords) == at);
+                    usual.then(|| entry(at)).flatten().filter(|(_, d)| fits(d))
+                })
                 .or_else(|| {
                     t.used.iter().filter(used).filter_map(|u| entry((u.slot, u.table_offset_dwords))).find(|(_, d)| fits(d))
                 })
         };
-        let (at, format) = match role {
-            Role::Resolve => (LIGHT, LIGHT_FORMAT),
-            Role::Radiance => (RADIANCE, RADIANCE_FORMAT),
-            Role::Miss => (MISS_LIGHT, RADIANCE_FORMAT),
+        let (places, format): (&[(u8, u32)], _) = match role {
+            Role::Resolve => (&[LIGHT, LIGHT_CB], LIGHT_FORMAT),
+            Role::Radiance => (&[RADIANCE], RADIANCE_FORMAT),
+            Role::Miss => (&[MISS_LIGHT], RADIANCE_FORMAT),
         };
-        let Some((image, of)) = find(ResourceType::Uav, at, &|d| d.Format == format) else {
+        let Some((image, of)) = find(ResourceType::Uav, places, &|d| d.Format == format) else {
             once!(?role, program = %p.name, "no stand-in for the indirect light: no image of its format in the program's tables");
             return false;
         };
@@ -4652,7 +4654,7 @@ impl State {
                 let fits = |d: &D3D12_RESOURCE_DESC| {
                     crate::ambient::depth_read(d.Format).is_some() && (d.Width, d.Height) == (of.Width, of.Height)
                 };
-                let Some((depth, _)) = find(ResourceType::Srv, DEPTH, &fits) else {
+                let Some((depth, _)) = find(ResourceType::Srv, &[DEPTH], &fits) else {
                     once!(?role, program = %p.name, "no stand-in for the indirect light: no depth of the light's size in the program's tables");
                     return false;
                 };
@@ -4687,7 +4689,7 @@ impl State {
                     }
                     plain
                 };
-                let Some((depth, _)) = find(ResourceType::Srv, MISS_DEPTH, &fits).or_else(in_frame) else {
+                let Some((depth, _)) = find(ResourceType::Srv, &[MISS_DEPTH], &fits).or_else(in_frame) else {
                     once!(?role, program = %p.name, "no stand-in for reflections: no depth of the picture's size");
                     return false;
                 };

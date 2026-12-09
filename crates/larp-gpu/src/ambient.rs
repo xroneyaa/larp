@@ -87,6 +87,9 @@ fn is_miss(container: &[u8]) -> bool {
 /// visible surfaces: root parameter and place in its table, in dwords (as
 /// Victory found them; other places are searched by format and size).
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
+/// Alternate diffuse-light UAV slot used by Series S checkerboard resolve
+/// (`CS_ScreenProbes_TemporalResolve_CB_*`).
+pub(crate) const LIGHT_CB: (u8, u32) = (1, 184);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// The images' formats: R32_UINT holding R9G9B9E5, R11G11B10_FLOAT.
@@ -169,7 +172,7 @@ pub(crate) fn depth_read(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=10, b0), DescriptorTable(SRV(t0), UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=11, b0), DescriptorTable(SRV(t0), UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -178,7 +181,7 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most;
+    float follow; float most; uint first;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -221,7 +224,8 @@ void mean() {
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    float3 next = first != 0u ? now : (was.a > 0.0 ? lerp(was.rgb, now, follow) : now);
+    cells[CELLS] = float4(next, 1.0);
 }
 #endif
 
@@ -511,6 +515,9 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: AtomicBool = AtomicBool::new(false);
+/// Whether the next `mean` dispatch is the first one for `cells[CELLS]`,
+/// ensuring the initial frame overwrites uninitialized GPU memory.
+static FIRST_MEAN: AtomicBool = AtomicBool::new(true);
 /// Whether the resolve's stand-in has gathered the points once: reflections
 /// take them from then on (those of the frame before, as the miss program
 /// runs before the resolve) instead of gathering them again.
@@ -577,7 +584,7 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
     };
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 10];
+    let mut words = [0u32; 11];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -586,6 +593,7 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
     words[7] = size[1];
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
+    words[10] = u32::from(role == Role::Radiance && FIRST_MEAN.swap(false, Ordering::Relaxed));
     list.keep(&pass.views);
     list.keep(&pass.cells);
     list.keep(&pass.points);
@@ -605,7 +613,7 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
         uav_barrier(l);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 10, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 11, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, table);
         l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
