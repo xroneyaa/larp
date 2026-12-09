@@ -14,6 +14,9 @@
 //! records the slot map (`t0`: each host group's group within its record), `b0` then holding
 //! `larp_shader::emit::INDIRECT_SLOT_MAP_FLAG`.
 //!
+//! A run of single-record indirect dispatches with no count on one list shares one prep
+//! ([`RUN`], [`Run`]): each takes a slot of the arguments.
+//!
 //! Each step moves the buffers between the common state and the one it needs, so lists
 //! recorded apart and submitted together find them as they expect.
 
@@ -29,8 +32,16 @@ use crate::hostmem::Pool;
 
 /// Words of the slot map: one per host group (the cap is 65,535 groups).
 const SLOT_MAP_BYTES: u64 = 65_536 * 4;
-/// Host dispatch arguments at byte 0, draw arguments at byte 16.
-const ARGS_BYTES: u64 = 32;
+/// Single-record indirect dispatches one run's prep ([`RUN`]) makes arguments for at most.
+pub(crate) const RUN_SLOTS: u32 = 256;
+/// Bytes of one dispatch's arguments: the host dispatch's at byte 0, the draw's at
+/// [`DRAW_ARGS_AT`]. [`PREP`] fills slot 0.
+pub(crate) const SLOT_BYTES: u64 = 32;
+const ARGS_BYTES: u64 = RUN_SLOTS as u64 * SLOT_BYTES;
+/// A run's table: the entries' count at word 0, then from word 4 an entry of four words a
+/// dispatch: its record's word in the records buffer, its program's most primitives, its
+/// group cap, unused.
+const RUN_TABLE_BYTES: u64 = 16 + RUN_SLOTS as u64 * 16;
 pub(crate) const DRAW_ARGS_AT: u64 = 16;
 
 /// Structured word buffers: `D3DCompile` may be vkd3d-shader's, which lacks the
@@ -84,6 +95,94 @@ void main() {
 }
 "#;
 
+/// [`PREP`] for a run of single-record indirect dispatches with no count, each with its own
+/// program: one thread an entry of the run's table ([`RUN_TABLE_BYTES`]), its arguments to its
+/// slot ([`SLOT_BYTES`]). The table is upload memory the list's recording fills draw by draw
+/// after this pass is recorded (`Run::add`), and the GPU reads it when the list runs. Same
+/// root signature as [`PREP`].
+const RUN: &str = r#"
+StructuredBuffer<uint> args : register(t0);
+StructuredBuffer<uint> table : register(t1);
+RWStructuredBuffer<uint> out_args : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint i = id.x;
+    if (i >= table[0]) {
+        return;
+    }
+    uint e = 4 + i * 4;
+    uint at = table[e];
+    uint max_primitives = table[e + 1];
+    uint cap = min(table[e + 2], 65535u);
+    // 1D console dispatches (bymsec/victory-rx580 1dda3e0): y or z of 0 counts as 1.
+    uint g = args[at] * max(args[at + 1], 1u) * max(args[at + 2], 1u);
+    uint total = min(g, cap);
+    uint o = i * 8;
+    out_args[o] = total;
+    out_args[o + 1] = 1;
+    out_args[o + 2] = 1;
+    out_args[o + 3] = 0;
+    out_args[o + 4] = total * max_primitives * 3;
+    out_args[o + 5] = 1;
+    out_args[o + 6] = 0;
+    out_args[o + 7] = 0;
+}
+"#;
+
+/// A run of single-record indirect mesh dispatches with no count on one host list, their
+/// records in one buffer: one prep pass ([`RUN`]) at the first makes every one's arguments, the
+/// list's recording adding each to the pass's table as it comes. A run holds while nothing that
+/// may write memory or order work is recorded between its dispatches
+/// (`crate::host::HostList::end_mesh_runs`): a record a shader writes is read as arguments only
+/// after a barrier, on the console as here, so none can change under the run.
+pub(crate) struct Run {
+    /// The list's number, its run count and the records' buffer.
+    key: (u64, u64, u64),
+    /// The table's CPU address: upload memory the list holds until its reset.
+    table: usize,
+    count: u32,
+}
+
+impl Run {
+    /// Whether the run takes one more dispatch of the list in the state `key`.
+    pub(crate) fn takes(&self, key: (u64, u64, u64)) -> bool {
+        self.key == key && self.count < RUN_SLOTS
+    }
+
+    /// One more dispatch, its record at word `record` of the records' buffer: its slot.
+    pub(crate) fn add(&mut self, record: u32, max_primitives: u32, cap: u32) -> u32 {
+        let slot = self.count;
+        let table = self.table as *mut u32;
+        // SAFETY: the list's upload memory of RUN_TABLE_BYTES, held until its reset, which
+        // clears the state holding the run; the slot is below RUN_SLOTS (`Run::takes`).
+        unsafe {
+            let entry = table.add(4 + slot as usize * 4);
+            entry.write(record);
+            entry.add(1).write(max_primitives);
+            entry.add(2).write(cap);
+            entry.add(3).write(0);
+            table.write(slot + 1);
+        }
+        self.count += 1;
+        slot
+    }
+}
+
+/// The end of a run on `list` (`crate::host::HostList::end_mesh_runs`): the arguments, left in
+/// the indirect argument state by its prep ([`Buffers::start_run`]), back in the common state.
+pub(crate) fn release_args(list: &HostList) {
+    if let Some(b) = buffers() {
+        // SAFETY: an open list; our buffer.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                &b.args,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COMMON,
+            )])
+        };
+    }
+}
+
 pub(crate) struct Buffers {
     pub(crate) output: ID3D12Resource,
     pub(crate) output_gpu: u64,
@@ -94,6 +193,7 @@ pub(crate) struct Buffers {
     pub(crate) args_gpu: u64,
     prep_root: ID3D12RootSignature,
     prep_pso: ID3D12PipelineState,
+    run_pso: ID3D12PipelineState,
 }
 
 // SAFETY: D3D12 resources, root signatures and pipelines are free-threaded.
@@ -126,8 +226,11 @@ fn make() -> Option<Buffers> {
     let (output, output_bytes) = output(h)?;
     let slot_map = h.uav_buffer(Pool::Bind, SLOT_MAP_BYTES)?;
     let args = h.uav_buffer(Pool::Bind, ARGS_BYTES)?;
-    let (prep_root, prep_pso) = prep(&h.device)
+    let (prep_root, prep_pso) = prep(&h.device, PREP, None)
         .inspect_err(|e| tracing::warn!(error = %e, "mesh emulation: no indirect prep pipeline"))
+        .ok()?;
+    let (_, run_pso) = prep(&h.device, RUN, Some(&prep_root))
+        .inspect_err(|e| tracing::warn!(error = %e, "mesh emulation: no run prep pipeline"))
         .ok()?;
     crate::host::name(&output, || format!("mesh emulation output {output_bytes:#x}"));
     crate::host::name(&slot_map, || "mesh emulation slot map".into());
@@ -136,17 +239,23 @@ fn make() -> Option<Buffers> {
     let (output_gpu, slot_map_gpu, args_gpu) =
         unsafe { (output.GetGPUVirtualAddress(), slot_map.GetGPUVirtualAddress(), args.GetGPUVirtualAddress()) };
     tracing::info!(output_mb = output_bytes >> 20, "mesh emulation: buffers made");
-    Some(Buffers { output, output_gpu, output_bytes, slot_map, slot_map_gpu, args, args_gpu, prep_root, prep_pso })
+    Some(Buffers { output, output_gpu, output_bytes, slot_map, slot_map_gpu, args, args_gpu, prep_root, prep_pso, run_pso })
 }
 
-fn prep(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+/// A prep pass's pipeline from `source`, on `root` if given, else on a root signature made for
+/// it: 8 constants, two root SRVs, two root UAVs.
+fn prep(
+    device: &ID3D12Device,
+    source: &str,
+    root: Option<&ID3D12RootSignature>,
+) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
-            PREP.as_ptr().cast(),
-            PREP.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("mesh_emulation_prep"),
             None,
             None,
@@ -168,7 +277,9 @@ fn prep(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    let root = crate::host::root_signature_from_params(
+    let root = match root {
+        Some(root) => root.clone(),
+        None => crate::host::root_signature_from_params(
         device,
         &[
             crate::host::root_param_constants(0, 8),
@@ -177,7 +288,8 @@ fn prep(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
         ],
-    )?;
+    )?,
+    };
     // SAFETY: the blob's own bytes.
     unsafe {
         let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
@@ -271,6 +383,36 @@ impl Buffers {
         }
         list.keep(&self.args);
         true
+    }
+
+    /// A run's prep ([`RUN`]) over the records in the buffer at host address `key.2`, recorded
+    /// now with an empty table that [`Run::add`] fills: leaves [`Buffers::args`] in the indirect
+    /// argument state for the run's dispatches, until the list's next command that ends the run
+    /// ([`release_args`]). Binds a compute root and pipeline of its own. None if the list has no upload
+    /// memory for the table.
+    pub(crate) fn start_run(&self, list: &HostList, key: (u64, u64, u64)) -> Option<Run> {
+        let (table_gpu, table) = list.scratch(RUN_TABLE_BYTES)?;
+        // SAFETY: the list's upload memory, RUN_TABLE_BYTES of it.
+        unsafe { table.cast::<u32>().write(0) };
+        let l = &list.list;
+        let constants = [0u32; 8];
+        // SAFETY: an open list; the records' buffer is kept by the caller's list, ours live as
+        // long as the process, the table as long as the list.
+        unsafe {
+            l.ResourceBarrier(&[transition(&self.args, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            l.SetComputeRootSignature(&self.prep_root);
+            l.SetPipelineState(&self.run_pso);
+            l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, key.2);
+            l.SetComputeRootShaderResourceView(2, table_gpu);
+            l.SetComputeRootUnorderedAccessView(3, self.args_gpu);
+            l.SetComputeRootUnorderedAccessView(4, self.slot_map_gpu);
+            l.Dispatch(RUN_SLOTS / 64, 1, 1);
+            l.ResourceBarrier(&[transition(&self.args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+        }
+        list.keep(&self.args);
+        list.hold_mesh_args();
+        Some(Run { key, table: table as usize, count: 0 })
     }
 
     /// After an indirect draw: the arguments and slot map back in the common state.

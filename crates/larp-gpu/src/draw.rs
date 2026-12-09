@@ -432,6 +432,9 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    /// The run of single-record indirect mesh draws open, one prep for all of them
+    /// (`crate::mesh_emu::Run`).
+    mesh_run: Option<crate::mesh_emu::Run>,
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
@@ -2494,6 +2497,7 @@ impl State {
             views,
             host_pipeline,
             host_roots,
+            mesh_run,
             sent: _,
             host_heaps,
             heap_tables,
@@ -2556,6 +2560,7 @@ impl State {
         views.reuse();
         *host_pipeline = 0;
         *host_roots = [0; 2];
+        *mesh_run = None;
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
@@ -5395,6 +5400,36 @@ impl State {
         ran
     }
 
+    /// The slot of the open run's arguments (`crate::mesh_emu::Run`) for one more
+    /// single-record indirect mesh dispatch, its record at byte `at` of the buffer at host
+    /// address `records`: a new run, its prep recorded here, when none is open on the list for
+    /// that buffer or the open one is full. None if the record is not on 4 bytes or the list
+    /// has no upload memory for the run's table.
+    fn mesh_run_slot(
+        &mut self,
+        list: &HostList,
+        b: &crate::mesh_emu::Buffers,
+        (records, at): (u64, u64),
+        max_primitives: u32,
+        cap: u32,
+    ) -> Option<u32> {
+        if at % 4 != 0 {
+            return None;
+        }
+        if !self.mesh_run.as_ref().is_some_and(|r| r.takes((list.id(), list.mesh_runs(), records))) {
+            self.mesh_run = None;
+            // the open run's arguments back in the common state for the new run's prep
+            list.end_mesh_runs();
+            let key = (list.id(), list.mesh_runs(), records);
+            let run = b.start_run(list, key)?;
+            // (the prep bound a compute root and pipeline of its own)
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            self.mesh_run = Some(run);
+        }
+        self.mesh_run.as_mut().map(|r| r.add((at / 4) as u32, max_primitives, cap))
+    }
+
     /// An indirect mesh dispatch by emulation: `max` records `stride` bytes apart in `args` at
     /// title address `arguments`, the count in `counter` if the title gives one. The prep pass
     /// turns them into one host dispatch and one draw.
@@ -5436,6 +5471,37 @@ impl State {
         if let Some((s, _)) = counter {
             list.keep(&s.buffer);
         }
+        if max == 1 && count.is_none() && crate::perf_flags::mesh_runs()
+            && let Some(slot) = self.mesh_run_slot(list, b, records, e.emu.max_primitives, cap)
+        {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("indirect mesh max 1 at {arguments:#x} (emulated) run slot {slot}"), false));
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("indirect"));
+            let at = u64::from(slot) * crate::mesh_emu::SLOT_BYTES;
+            let mut ran = self.emulated_compute(list, e, b, 0);
+            if ran {
+                b.before_compute(list);
+                // SAFETY: an open list with the compute step bound; our arguments.
+                unsafe { list.list.ExecuteIndirect(&dispatch, 1, &b.args, at, None, 0) };
+                b.before_draw(list);
+                ran = self.emulated_draw(list, p, e, b);
+                if ran {
+                    let draw_at = at + crate::mesh_emu::DRAW_ARGS_AT;
+                    // SAFETY: an open list with the draw step bound; our arguments.
+                    unsafe { list.list.ExecuteIndirect(&draw, 1, &b.args, draw_at, None, 0) };
+                }
+                b.after_draw(list);
+            } else {
+                why("mesh emulation: the compute step could not be bound");
+            }
+            self.emulated_done(list);
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            }
+            return ran;
+        }
+        list.end_mesh_runs();
         if !b.prepare_indirect(list, records, count, stride, max, e.emu.max_primitives, cap) {
             why("mesh emulation: records or count not on 4 bytes");
             return false;
@@ -7256,6 +7322,7 @@ impl State {
         if kind == MESH && p.mesh_emu.is_some() {
             return self.execute_indirect_mesh_emulated(list, p, (stride, max), &args, arguments, counter.as_ref(), &why);
         }
+        list.end_mesh_runs();
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()

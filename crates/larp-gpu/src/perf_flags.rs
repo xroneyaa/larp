@@ -23,6 +23,13 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// Runs of single-record indirect mesh dispatches share one prep pass (`crate::mesh_emu::Run`):
+/// on unless `LARP_MESH_RUNS=0`.
+pub(crate) fn mesh_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MESH_RUNS", "one prep pass a run of single-record indirect mesh dispatches")
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

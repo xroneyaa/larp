@@ -3534,6 +3534,13 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    /// Counts the title's commands that may write memory or order work on the list
+    /// ([`HostList::end_mesh_runs`]): a run of single-record indirect mesh draws
+    /// (`crate::mesh_emu::Run`) holds only while it is unchanged.
+    mesh_runs: std::sync::atomic::AtomicU64,
+    /// The mesh emulation's arguments are in the indirect argument state for the open run
+    /// ([`HostList::hold_mesh_args`]): [`HostList::end_mesh_runs`] moves them back.
+    mesh_args_held: std::sync::atomic::AtomicBool,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -8042,6 +8049,8 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                mesh_runs: std::sync::atomic::AtomicU64::new(0),
+                mesh_args_held: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
@@ -12688,6 +12697,29 @@ impl HostList {
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
+        self.end_mesh_runs();
+    }
+
+    /// Ends the run of single-record indirect mesh draws open on the list, if any
+    /// (`crate::mesh_emu::Run`): a command of the title's that may write memory or order
+    /// work came between its draws.
+    pub(crate) fn end_mesh_runs(&self) {
+        self.mesh_runs.fetch_add(1, Ordering::Relaxed);
+        if self.mesh_args_held.swap(false, Ordering::Relaxed) {
+            crate::mesh_emu::release_args(self);
+        }
+    }
+
+    /// The open run left the mesh emulation's arguments in the indirect argument state on the
+    /// list: [`HostList::end_mesh_runs`] records their move back to the common state, before
+    /// the command of the title's that ends the run.
+    pub(crate) fn hold_mesh_args(&self) {
+        self.mesh_args_held.store(true, Ordering::Relaxed);
+    }
+
+    /// What [`HostList::end_mesh_runs`] has counted on the list.
+    pub(crate) fn mesh_runs(&self) -> u64 {
+        self.mesh_runs.load(Ordering::Relaxed)
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -19568,6 +19600,8 @@ pub(crate) mod pix_test_support {
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            mesh_runs: std::sync::atomic::AtomicU64::new(0),
+            mesh_args_held: std::sync::atomic::AtomicBool::new(false),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
