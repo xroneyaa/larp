@@ -2400,6 +2400,23 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether `v_movrels_b32` reads lower as the linear compare-and-select chain instead of the
+/// binary select tree ([`Lower::indexed_read`]): on NVIDIA hosts, whose shader compiler faults
+/// on some programs' trees (a GTX 1080 Ti, NVIDIA 580 under vkd3d-proton: an access violation
+/// inside `vkCreateComputePipelines`). `LARP_MOVRELS_CHAIN=1` or `0` decides on any host; it is
+/// in [`crate::SWITCHES`], and [`host_nvidia`] is in the shader cache's key.
+pub fn movrels_chain() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        match std::env::var("LARP_MOVRELS_CHAIN").ok().as_deref().map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        }
+    });
+    asked.unwrap_or_else(host_nvidia)
+}
+
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
 /// GPUs read their rows as before.
@@ -3850,8 +3867,28 @@ impl<'a> Lower<'a> {
         if !every {
             if halves {
                 need(self.cur_ir);
+                return Err(WHERE);
             }
-            return Err(WHERE);
+            // shortcut: one host wave of 64 where not every lane runs (b22a16a178976e1b, 14
+            // dispatches a frame on RDNA1): the host's sum of the running lanes' terms, in f32,
+            // rounded to 16 bits once. The console adds +0 for the others and rounds at each
+            // of its six steps, so the last bits may differ; the high half is the first running
+            // lane's (the console's lane 0 need not run).
+            let c = self.cur;
+            let (f32t, i32t) = (self.s.t.f32, self.s.t.i32);
+            let low = self.s.m.i32(0xFFFF);
+            let h = self.s.m.bin(c, Bin::And, x, low);
+            let f = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+            let (k, u) = (self.s.m.i8(0), self.s.m.i8(0));
+            let total = self.s.op(c, "waveActiveOp.f32", Attr::NoUnwind, f32t, 119, &[f, k, u]);
+            self.s.flags |= flags::WAVE_OPS;
+            let sum = self.f16_narrow(total);
+            let c = self.cur;
+            let sum = self.s.m.bin(c, Bin::And, sum, low);
+            let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+            let high = self.s.m.i32(0xFFFF_0000);
+            let first = self.s.m.bin(c, Bin::And, first, high);
+            return Ok(self.s.m.bin(c, Bin::Or, first, sum));
         }
         let c = self.cur;
         let i32t = self.s.t.i32;

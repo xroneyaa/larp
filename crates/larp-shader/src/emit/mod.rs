@@ -129,7 +129,8 @@ pub use sampler::StaticSampler;
 pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use lower::{
     EMULATED_BARYCENTRICS, EMULATED_CORNER, barycentrics_emulated, host_float_bits, host_nvidia,
-    host_uses_wave32, set_emulate_barycentrics, set_host_max_wave, set_host_nvidia,
+    host_uses_wave32, movrels_chain, set_emulate_barycentrics, set_host_max_wave,
+    set_host_nvidia,
 };
 pub use rect::rect_list_gs;
 pub use shader::{

@@ -2684,6 +2684,24 @@ fn barycentrics_are_emulated_only_where_missing_or_asked() {
     );
 }
 
+/// Whether an adapter of DXGI vendor id `vendor` and UTF-16 `description` is NVIDIA's: its
+/// vendor id, or (DXVK reporting AMD's `0x1002` for it) a name that says NVIDIA.
+fn nvidia_adapter(vendor: u32, description: &[u16]) -> bool {
+    let len = description.iter().position(|&c| c == 0).unwrap_or(description.len());
+    vendor == 0x10de
+        || String::from_utf16_lossy(&description[..len]).to_ascii_uppercase().contains("NVIDIA")
+}
+
+#[cfg(test)]
+#[test]
+fn nvidia_adapters_are_known_by_vendor_or_name() {
+    let name = |s: &str| s.encode_utf16().chain([0, 0]).collect::<Vec<u16>>();
+    assert!(nvidia_adapter(0x10de, &name("NVIDIA GeForce GTX 1080 Ti")));
+    assert!(nvidia_adapter(0x1002, &name("NVIDIA GeForce GTX 1080 Ti")), "DXVK's vendor id");
+    assert!(!nvidia_adapter(0x1002, &name("AMD Radeon RX 5700 XT")));
+    assert!(!nvidia_adapter(0x8086, &name("Intel(R) Arc(TM) B580 Graphics")));
+}
+
 /// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
 /// (SM 6.6), before `require_ray_queries` runs so cards without these
 /// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
@@ -3257,10 +3275,12 @@ fn create() -> windows::core::Result<Host> {
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
         // `LARP_HOST_FLOAT` only acts there too.
+        // Under Wine, DXVK's DXGI reports an NVIDIA card with AMD's vendor id unless NVAPI
+        // is on; its name still says NVIDIA (`nvidia_adapter`).
         let nvidia = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+            .is_some_and(|d| nvidia_adapter(d.VendorId, &d.Description));
         larp_shader::emit::set_host_nvidia(nvidia);
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(

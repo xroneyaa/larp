@@ -186,6 +186,16 @@ impl Lower<'_> {
         if regs.is_empty() {
             return zero;
         }
+        if super::movrels_chain() {
+            // the linear chain: NVIDIA's compiler faults on some of the trees below
+            let mut r = zero;
+            for (k, &x) in regs.iter().enumerate() {
+                let kk = self.s.m.i32(k as u32);
+                let is = self.s.m.cmp(c, pred::EQ, m0, kk);
+                r = self.s.m.select(c, is, x, r);
+            }
+            return r;
+        }
         let levels = regs.len().next_power_of_two().trailing_zeros();
         let (mut level, one) = (regs, self.s.m.i32(1));
         for bit in 0..levels {
