@@ -1,3 +1,18 @@
+# LarpCity (`larp`) — Non-RT / Pascal Fork (`xroneyaa/larp`)
+
+> **Non-RT / GTX 1060 6GB (Pascal) Fork** of [`larpcity/larp`](https://github.com/larpcity/larp) (`GPL-3.0-or-later`).
+>
+> This fork enables launching and playing on GPUs without hardware Ray Tracing (RT cores) or Mesh Shaders — specifically targeting **NVIDIA GeForce GTX 1060 6GB (Pascal)**, other GTX 10-series / GTX 16-series cards, and DXR Tier 0.0 / 1.0 GPUs:
+> - **Pascal Shader Capability Emulation:** `SV_Barycentrics` geometry-shader fallback with `corner-0` copy, compute-based Mesh Shader emulation with batching/regions/hoisting, and NVIDIA `v_movrels` linear-chain compiler-crash fix (upstream PRs `#4740`–`#4744` by `Carl-Llewellyn`).
+> - **Non-RT / Below DXR Tier 1.1 Fallback:** automatic `!host_inline_rt()`, constant-miss BVH lowering, `no-rt/` shadow replacement shaders, non-RT defaults (`LARP_RT=0` / `ray_tracing = off`), and automatic DXR Tier 0.0 continuation without exit code `78` (upstream PR `#1918` by `kazmc99`, extended for Tier 0.0).
+> - **No-RT Visual & Barrier Fixes:** skips all-miss primary probe & 9 dead RT passes, adds global UAV barrier around `CS_MaterialTilesInitial` (upstream PR `#4576` by `iguessrob`).
+> - **Screen-Radiance Ambient & Reflections Stand-in:** approximates indirect lighting and reflections from screen radiance so interiors aren't pitch-black or sky-flooded (`LARP_AMBIENT`, upstream PRs `#3083`/`#3084` by `thedanmaor`).
+> - **6 GB VRAM Heap Sizing:** shrinks placed texture pools (`16 MiB`) and card buffer heaps (`32 MiB`) on `<= 6 GiB` GPUs (upstream PR `#4574` by `iguessrob`).
+>
+> **GTX 1060 6GB Quick Start:** Extract the official `larp-v1.3.0-windows-FULL.zip` first, extract this fork's UPDATE zip over `Larp\`, install Visual C++ 2015–2022 x64 Redistributable, run `configure.cmd` -> `series-s`, and launch via `series-s.cmd`. FSR/DittoSR runs automatically when `bin\fsr\` is present (do not force `LARP_UPSCALER=dlss`). If VRAM is tight, set `stream_budget = 1500`–`2000` in `settings.ini` (`LARP_RT=0`, `LARP_AMBIENT=0` or `0.8`/`1.8` are available if needed).
+
+---
+
 # LarpCity (`larp`)
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
