@@ -140,7 +140,7 @@ fn on_with(set: Set, queries: bool) -> bool {
 
 /// Whether the stand-in is on.
 pub(crate) fn on() -> bool {
-    on_with(set(), crate::rt::host_queries())
+    on_with(set(), larp_shader::emit::host_inline_rt())
 }
 
 /// Strength and radius of the creases' shade.
