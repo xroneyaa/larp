@@ -113,7 +113,7 @@ enum OutputSource {
     /// Emulated barycentrics (`lower::EMULATED_BARYCENTRICS`): column c is 1 at corner c, 0 at
     /// the others.
     Weights,
-    /// A vertex value at the triangle's corner `k` (1 or 2), not this vertex's
+    /// A vertex value at the triangle's corner `k` (0, 1 or 2), not this vertex's
     /// (`lower::EMULATED_CORNER`).
     Corner { k: u32, dword_offset: u32, avail_cols: u8 },
 }
@@ -292,9 +292,9 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
         None
     };
 
-    // The records of the triangle's corners 1 and 2, where an input of ours reads them.
-    let mut corners = [None, None];
-    for k in 1..=2u32 {
+    // The records of the triangle's corners 0, 1 and 2, where an input of ours reads them.
+    let mut corners = [None, None, None];
+    for k in 0..=2u32 {
         if !plan.iter().any(|o| matches!(o.src, OutputSource::Corner { k: c, .. } if c == k)) {
             continue;
         }
@@ -310,7 +310,7 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
         let v_rel = s.m.bin(draw_bb, Bin::Mul, v_idx, v_stride);
         let v_off_base = s.m.i32(emu.vertex_offset_bytes());
         let v_off = s.m.bin(draw_bb, Bin::Add, v_off_base, v_rel);
-        corners[k as usize - 1] = Some(s.m.bin(draw_bb, Bin::Add, group_base, v_off));
+        corners[k as usize] = Some(s.m.bin(draw_bb, Bin::Add, group_base, v_off));
     }
 
     let zero_f = s.m.f32(0);
@@ -333,7 +333,7 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
         let (base, dword_offset, avail_cols) = match out.src {
             OutputSource::Weights => unreachable!(),
             OutputSource::Corner { k, dword_offset, avail_cols } => {
-                (corners[k as usize - 1].expect("corner base"), dword_offset, avail_cols)
+                (corners[k as usize].expect("corner base"), dword_offset, avail_cols)
             }
             OutputSource::Vertex {
                 dword_offset,
@@ -453,7 +453,7 @@ fn build_output_plan(
                     .strip_prefix(super::lower::EMULATED_CORNER)
                     .and_then(|rest| {
                         let (k, name) = rest.split_once('_')?;
-                        let k: u32 = k.parse().ok().filter(|k| (1..=2).contains(k))?;
+                        let k: u32 = k.parse().ok().filter(|k| (0..=2).contains(k))?;
                         Some((k, SigElement { name: name.into(), ..pi.clone() }))
                     });
                 let src = if pi.name == super::lower::EMULATED_BARYCENTRICS {
