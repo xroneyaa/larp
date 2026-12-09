@@ -2335,6 +2335,10 @@ thread_local! {
     /// For tests on this thread: whether the host is NVIDIA's for [`user_zero_wanted`], whatever
     /// [`set_host_nvidia`] said (the stage still decides, as on a real host).
     pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: whether barycentrics are emulated ([`barycentrics_emulated`]),
+    /// whatever [`set_emulate_barycentrics`] said.
+    pub(super) static TEST_EMULATE_BARYCENTRICS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
@@ -2568,15 +2572,19 @@ pub fn set_emulate_barycentrics(on: bool) {
 
 /// Whether barycentrics are read from inputs of ours ([`set_emulate_barycentrics`]).
 pub fn barycentrics_emulated() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_EMULATE_BARYCENTRICS.get() {
+        return on;
+    }
     EMULATE_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The input of ours that stands for `SV_Barycentrics` (x, y, z: the weights of the
 /// triangle's corners 0, 1, 2) where they are emulated.
 pub const EMULATED_BARYCENTRICS: &str = "LARPBARY";
-/// Prefix of an input of ours holding another input's value at a triangle's corner 1 or 2
-/// (`LARPV1_` then that input's name, the same index), where `attributeAtVertex` is
-/// emulated; corner 0 is the input itself, constant (the provoking vertex).
+/// Prefix of an input of ours holding another input's value at a triangle's corner 0, 1 or
+/// 2 (`LARPV1_` then that input's name, the same index), constant, where
+/// `attributeAtVertex` is emulated.
 pub const EMULATED_CORNER: &str = "LARPV";
 
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
@@ -13093,12 +13101,12 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
-        let v0 = self.vertex_input(id, col, 0);
+        let v0 = self.vertex_input(id, col, 0)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
-            let vk = self.vertex_input(id, col, k);
+            let vk = self.vertex_input(id, col, k)?;
             let d = self.s.m.bin(c, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
@@ -13111,39 +13119,41 @@ impl<'a> Lower<'a> {
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
-    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
         if barycentrics_emulated() {
-            // Corner 0 is the element itself (constant: the provoking vertex's); corners 1 and
-            // 2 are constant copies of ours the geometry stage fills with those corners' values.
-            let at = if k == 0 {
-                Some(id)
-            } else {
-                let e = &self.s.inputs[id];
-                let name = format!("{EMULATED_CORNER}{k}_{}", e.name);
-                let index = e.index;
-                let same = |o: &SigElement| o.kind == 0 && o.name == name && o.index == index;
-                match self.s.inputs.iter().position(same) {
-                    Some(at) => Some(at),
-                    None => self.emulated_row().map(|row| {
-                        let copy = SigElement {
-                            name,
-                            interp: 1,
-                            row: Some(row),
-                            usage: 0,
-                            ..self.s.inputs[id].clone()
-                        };
-                        self.s.inputs.push(copy);
-                        self.s.inputs.len() - 1
-                    }),
+            // Every corner, 0 included, is a constant copy of ours that the geometry stage
+            // fills with that corner's value, so no corner depends on how the element itself
+            // is interpolated or on which vertex is the provoking one.
+            let e = &self.s.inputs[id];
+            let name = format!("{EMULATED_CORNER}{k}_{}", e.name);
+            let index = e.index;
+            let same = |o: &SigElement| o.kind == 0 && o.name == name && o.index == index;
+            let at = match self.s.inputs.iter().position(same) {
+                Some(at) => at,
+                None => {
+                    let row = self
+                        .emulated_row()
+                        .ok_or("no input row left for an emulated corner")?;
+                    let copy = SigElement {
+                        name,
+                        interp: 1,
+                        row: Some(row),
+                        usage: 0,
+                        ..self.s.inputs[id].clone()
+                    };
+                    self.s.inputs.push(copy);
+                    self.s.inputs.len() - 1
                 }
             };
-            let Some(at) = at else {
-                // No row left: zero (a pipeline that draws, if wrongly).
-                return self.s.m.f32(0);
-            };
+            // `load_any_input` gives every component type as an i32: a float's bits, an
+            // integer, or a bit widened. As a float, as the native path reads them.
             return match self.load_any_input(at, col) {
-                Val::I32(x) => self.s.m.cast(self.s.entry, Cast::Bitcast, x, self.s.t.f32),
-                _ => self.s.m.f32(0),
+                Val::I32(x) => Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, x, self.s.t.f32)),
+                Val::Bit(x) => {
+                    let z = self.s.m.cast(self.s.entry, Cast::ZExt, x, self.s.t.i32);
+                    Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, z, self.s.t.f32))
+                }
+                Val::Missing(why) => Err(why),
             };
         }
         let e = &mut self.s.inputs[id];
@@ -13170,11 +13180,11 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        if int {
+        Ok(if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
-        }
+        })
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit

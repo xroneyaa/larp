@@ -2,10 +2,9 @@
 //! (`lower::set_emulate_barycentrics`: a GTX 10 series card) what it reads in their place
 //! when the title draws it after a vertex shader of its own: the corner weights
 //! (`lower::EMULATED_BARYCENTRICS`, column c 1 at corner c and 0 at the others) and
-//! corners 1 and 2 of constant inputs (`lower::EMULATED_CORNER`). Each triangle comes in
-//! and goes out as it is, its vertices in their order: corner 0 is the first, which the
-//! host takes a constant input from (the provoking vertex), as `lower::barycentric` orders
-//! the corners.
+//! corners 0, 1 and 2 of constant inputs (`lower::EMULATED_CORNER`), each written to all
+//! three vertices so it reaches every pixel as it is. Each triangle comes in and goes out
+//! as it is, its vertices in their order, as `lower::barycentric` orders the corners.
 //!
 //! Its outputs are the pixel program's inputs, register for register, each taken from
 //! the vertex shader's output of the same semantic; its inputs are the vertex shader's
@@ -119,7 +118,7 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
             .flatten()
             .and_then(|rest| {
                 let (k, name) = rest.split_once('_')?;
-                let k: usize = k.parse().ok().filter(|k| (1..=2).contains(k))?;
+                let k: usize = k.parse().ok().filter(|k| (0..=2).contains(k))?;
                 Some((
                     k,
                     SigElement {
@@ -426,25 +425,32 @@ mod tests {
         s.finish()
     }
 
-    /// What a pixel shader translated with emulated barycentrics reads: the weights, a
-    /// constant input (corner 0) and its corners 1 and 2.
+    /// What a pixel shader translated with emulated barycentrics reads: the weights and
+    /// corners 0, 1 and 2 of a constant input.
     fn emulated_inputs() -> Vec<SigElement> {
         vec![
             element("SV_Position", 3, 4, 0, 4),
             element("TEXCOORD", 0, 1, 1, 4),
             element(super::super::lower::EMULATED_BARYCENTRICS, 0, 2, 2, 3),
             element(
-                &format!("{}1_TEXCOORD", super::super::lower::EMULATED_CORNER),
+                &format!("{}0_TEXCOORD", super::super::lower::EMULATED_CORNER),
                 0,
                 1,
                 3,
                 4,
             ),
             element(
-                &format!("{}2_TEXCOORD", super::super::lower::EMULATED_CORNER),
+                &format!("{}1_TEXCOORD", super::super::lower::EMULATED_CORNER),
                 0,
                 1,
                 4,
+                4,
+            ),
+            element(
+                &format!("{}2_TEXCOORD", super::super::lower::EMULATED_CORNER),
+                0,
+                1,
+                5,
                 4,
             ),
         ]
@@ -514,5 +520,628 @@ mod tests {
         }
         s.m.terminate(b, Term::Ret);
         assert!(barycentric_gs(&s.finish(), &pixel(emulated_inputs())).is_err());
+    }
+
+    /// A pixel program that reads one input both interpolated and per vertex, drawn with its
+    /// barycentrics read natively (`attributeAtVertex`, where the device has them) and as
+    /// emulated (the geometry stage of [`barycentric_gs`]), each read back and checked against
+    /// the values the triangle's vertices hold.
+    #[cfg(windows)]
+    mod gpu {
+        use windows::Win32::Graphics::Direct3D::*;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::core::{Interface, PCSTR};
+
+        use super::super::super::bitcode::{Attr, Term};
+        use super::super::super::container::SigElement;
+        use super::super::super::host::{GPU_TEST_LOCK, Host};
+        use super::super::super::shader::Shader;
+        use super::super::super::{HostShader, lower, validator};
+        use super::super::barycentric_gs;
+        use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage};
+        use crate::{io, ir, resource, structure};
+
+        const S_ENDPGM: u32 = 0xBF81_0000;
+
+        /// VINTRP `op vdst, vsrc, attr<attr>.<chan>` (`vsrc` the parameter for
+        /// `v_interp_mov_f32`: 0 P10, 1 P20, 2 P0).
+        const fn vintrp(op: u32, vdst: u32, vsrc: u32, attr: u32, chan: u32) -> u32 {
+            0x32 << 26 | vdst << 18 | op << 16 | attr << 10 | chan << 8 | vsrc
+        }
+
+        /// The values of the triangle's vertices 0, 1 and 2 (the first, the provoking one):
+        /// channel x is interpolated, y read at P10 and P20, z at P0; all distinct and nonzero.
+        const VALUES: [[f32; 4]; 3] = [
+            [1.0, 10.0, 100.0, 1000.0],
+            [2.0, 13.0, 200.0, 2000.0],
+            [4.0, 17.0, 300.0, 3000.0],
+        ];
+
+        /// What the program writes for [`VALUES`] at the centre of the one-pixel target, which
+        /// the triangle covers with weights 1/2, 1/4, 1/4: x interpolated, P1 - P0 and
+        /// P2 - P0 of y, and z at the provoking vertex.
+        fn expected() -> [f32; 4] {
+            let [v0, v1, v2] = VALUES;
+            let x = 0.5 * v0[0] + 0.25 * v1[0] + 0.25 * v2[0];
+            [x, v1[1] - v0[1], v2[1] - v0[1], v0[2]]
+        }
+
+        fn element(name: &str, kind: u8, comp: u8, interp: u8, row: u32) -> SigElement {
+            SigElement {
+                name: name.into(),
+                index: 0,
+                kind,
+                comp,
+                interp,
+                row: Some(row),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            }
+        }
+
+        /// The console pixel program, translated with barycentrics emulated or not, its
+        /// attribute declared of component type `comp` (9 float, 5 uint):
+        ///
+        /// ```text
+        /// v_interp_p1_f32  v2, v0, attr0.x
+        /// v_interp_p2_f32  v2, v1, attr0.x
+        /// v_interp_mov_f32 v3, p10, attr0.y
+        /// v_interp_mov_f32 v4, p20, attr0.y
+        /// v_interp_mov_f32 v5, p0, attr0.z
+        /// exp mrt0 v2, v3, v4, v5 done vm
+        /// ```
+        fn pixel(comp: u8, emulated: bool) -> HostShader {
+            let words = [
+                vintrp(0, 2, 0, 0, 0),
+                vintrp(1, 2, 1, 0, 0),
+                vintrp(2, 3, 0, 0, 1),
+                vintrp(2, 4, 1, 0, 1),
+                vintrp(2, 5, 2, 0, 2),
+                0xF800_180F,
+                0x0504_0302,
+                S_ENDPGM,
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 8,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Ps {
+                    inputs: vec![PsInput {
+                        usage: Usage::Generic,
+                        row: 1,
+                        mask: 0xF,
+                        attr: 0,
+                        flat: false,
+                        fp16: false,
+                        pack2: false,
+                        row2: 0,
+                    }],
+                    // The perspective centre's i and j in v0 and v1.
+                    input_addr: 1 << 1,
+                    db_shader_control: 0,
+                    patches: Vec::new(),
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let inputs = vec![
+                SigElement {
+                    usage: 0,
+                    ..element("SV_Position", 3, 9, 4, 0)
+                },
+                SigElement {
+                    usage: 0,
+                    ..element("TEXCOORD", 0, comp, 2, 1)
+                },
+            ];
+            let target = SigElement {
+                interp: 0,
+                ..element("SV_Target", 16, 9, 0, 0)
+            };
+            lower::TEST_EMULATE_BARYCENTRICS.set(Some(emulated));
+            let lowered = lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs,
+                outputs: vec![target],
+                prims: Vec::new(),
+                mesh_stride: 0,
+            });
+            lower::TEST_EMULATE_BARYCENTRICS.set(None);
+            let l = lowered.expect("lower");
+            validate(&l.dxil);
+            HostShader {
+                stage: HwStage::Ps,
+                dxil: l.dxil,
+                user_data: l.user_data,
+                static_samplers: Vec::new(),
+                samplers: l.samplers,
+                root_cbvs: l.root_cbvs,
+                root_srvs: l.root_srvs,
+                root_uavs: l.root_uavs,
+                root_indexed_views: res.root_indexed_views.clone(),
+                half_views: l.half_views,
+                half_accesses: l.half_accesses,
+                lds_meetings: l.lds_meetings,
+                constant_reads: l.constant_reads,
+                slot_views: l.slot_views,
+            }
+        }
+
+        /// A vertex shader passing its position (row 0) and value (row 1, component type
+        /// `comp`) through.
+        fn vertex(comp: u8) -> HostShader {
+            let mut s = Shader::new(false);
+            s.inputs = vec![
+                element("POSITION", 0, 9, 0, 0),
+                element("VALUE", 0, comp, 0, 1),
+            ];
+            s.outputs = vec![
+                element("SV_Position", 3, 9, 4, 0),
+                element("TEXCOORD", 0, comp, 0, 1),
+            ];
+            let b = s.entry;
+            for id in 0..2u32 {
+                let (suffix, ty) = if id == 1 && comp != 9 {
+                    (".i32", s.t.i32)
+                } else {
+                    (".f32", s.t.f32)
+                };
+                for c in 0..4u8 {
+                    let args = [s.m.i32(id), s.m.i32(0), s.m.i8(c), s.m.undef(s.t.i32)];
+                    let v = s.op(
+                        b,
+                        &format!("loadInput{suffix}"),
+                        Attr::ReadNone,
+                        ty,
+                        4,
+                        &args,
+                    );
+                    let args = [s.m.i32(id), s.m.i32(0), s.m.i8(c), v];
+                    s.op(
+                        b,
+                        &format!("storeOutput{suffix}"),
+                        Attr::NoUnwind,
+                        s.t.void,
+                        5,
+                        &args,
+                    );
+                }
+            }
+            s.m.terminate(b, Term::Ret);
+            let dxil = s.finish();
+            validate(&dxil);
+            HostShader {
+                stage: HwStage::Vs,
+                dxil,
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+            }
+        }
+
+        fn validate(dxil: &[u8]) {
+            if let Ok(mut v) =
+                validator::Validator::load(validator::Validator::default_path().as_deref())
+            {
+                let mut copy = dxil.to_vec();
+                v.validate(&mut copy).expect("DXIL validation failed");
+            }
+        }
+
+        fn err(e: windows::core::Error) -> String {
+            e.message().to_string()
+        }
+
+        /// The hardware adapter (not the software one) or WARP, of shader model 6.6.
+        fn device(warp: bool) -> Result<Host, String> {
+            // SAFETY: plain D3D12/DXGI calls with valid out pointers.
+            unsafe {
+                let factory: IDXGIFactory4 =
+                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
+                let mut device: Option<ID3D12Device> = None;
+                if warp {
+                    let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
+                        .map_err(err)?;
+                } else {
+                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                    if let Some(made) = &device
+                        && let Ok(adapter) =
+                            factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
+                        && let Ok(desc) = adapter.GetDesc1()
+                        && (desc.Flags & 2 != 0
+                            || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
+                    {
+                        return Err("the default device is the software adapter".to_owned());
+                    }
+                }
+                let device = device.ok_or("no device")?;
+                let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+                    HighestShaderModel: D3D_SHADER_MODEL_6_6,
+                };
+                device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_SHADER_MODEL,
+                        (&raw mut sm).cast(),
+                        size_of_val(&sm) as u32,
+                    )
+                    .map_err(err)?;
+                if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
+                    return Err(format!("SM {:#x} only", sm.HighestShaderModel.0));
+                }
+                Ok(Host { device })
+            }
+        }
+
+        /// Whether `host` reads barycentrics natively (`D3D12_OPTIONS3`).
+        fn has_barycentrics(host: &Host) -> bool {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            // SAFETY: a valid out pointer of the size given.
+            let asked = unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS3,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            asked.is_ok() && options.BarycentricsSupported.as_bool()
+        }
+
+        fn buffer(
+            device: &ID3D12Device,
+            bytes: u64,
+            heap: D3D12_HEAP_TYPE,
+            state: D3D12_RESOURCE_STATES,
+        ) -> ID3D12Resource {
+            let props = D3D12_HEAP_PROPERTIES {
+                Type: heap,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: valid descriptions and out pointer.
+            unsafe {
+                device.CreateCommittedResource(
+                    &props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    state,
+                    None,
+                    &mut r,
+                )
+            }
+            .expect("CreateCommittedResource");
+            r.expect("a buffer")
+        }
+
+        /// Draws the triangle holding [`VALUES`] (as `comp` says: floats, or their bits as
+        /// unsigned integers) over a one-pixel target with `vs`, `gs` if any and `ps`; the
+        /// target's four channels.
+        fn draw(
+            host: &Host,
+            vs: &HostShader,
+            gs: Option<&[u8]>,
+            ps: &HostShader,
+        ) -> Result<[f32; 4], String> {
+            let device = &host.device;
+            let root = host.root_signature(vs, ps)?;
+            let names = [c"POSITION", c"VALUE"];
+            let layout: Vec<D3D12_INPUT_ELEMENT_DESC> = names
+                .iter()
+                .enumerate()
+                .map(|(k, n)| D3D12_INPUT_ELEMENT_DESC {
+                    SemanticName: PCSTR(n.as_ptr().cast()),
+                    SemanticIndex: 0,
+                    Format: if k == 1 {
+                        value_format(vs)
+                    } else {
+                        DXGI_FORMAT_R32G32B32A32_FLOAT
+                    },
+                    InputSlot: 0,
+                    AlignedByteOffset: D3D12_APPEND_ALIGNED_ELEMENT,
+                    InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                    InstanceDataStepRate: 0,
+                })
+                .collect();
+            let bytecode = |b: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: b.as_ptr().cast(),
+                BytecodeLength: b.len(),
+            };
+            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                // SAFETY: a borrowed pointer the descriptor never releases.
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                VS: bytecode(&vs.dxil),
+                GS: gs.map(bytecode).unwrap_or_default(),
+                PS: bytecode(&ps.dxil),
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: true.into(),
+                    ..Default::default()
+                },
+                InputLayout: D3D12_INPUT_LAYOUT_DESC {
+                    pInputElementDescs: layout.as_ptr(),
+                    NumElements: 2,
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                ..Default::default()
+            };
+            desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
+                D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+            // SAFETY: D3D12 calls on live objects with valid descriptions; the list's
+            // resources outlive its execution (waited for below).
+            unsafe {
+                let pso: ID3D12PipelineState =
+                    device.CreateGraphicsPipelineState(&desc).map_err(err)?;
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .map_err(err)?;
+                let alloc: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .map_err(err)?;
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &pso)
+                    .map_err(err)?;
+                // The vertices: a position, then the value (as floats, or their bits).
+                let mut words = Vec::new();
+                for (pos, v) in [[-1.0f32, -1.0], [3.0, -1.0], [-1.0, 3.0]]
+                    .iter()
+                    .zip(VALUES)
+                {
+                    words.extend([pos[0], pos[1], 0.5, 1.0].map(f32::to_bits));
+                    words.extend(v.map(f32::to_bits));
+                }
+                let vb = buffer(
+                    device,
+                    256,
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                let mut p = std::ptr::null_mut();
+                vb.Map(0, None, Some(&mut p)).map_err(err)?;
+                std::ptr::copy_nonoverlapping(words.as_ptr(), p.cast::<u32>(), words.len());
+                vb.Unmap(0, None);
+                let target_desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 1,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                };
+                let mut target: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &target_desc,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        None,
+                        &mut target,
+                    )
+                    .map_err(err)?;
+                let target = target.ok_or("no target")?;
+                let rtvs: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                        NumDescriptors: 1,
+                        ..Default::default()
+                    })
+                    .map_err(err)?;
+                let rtv = rtvs.GetCPUDescriptorHandleForHeapStart();
+                device.CreateRenderTargetView(&target, None, rtv);
+                let back = buffer(
+                    device,
+                    256,
+                    D3D12_HEAP_TYPE_READBACK,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                list.SetGraphicsRootSignature(&root);
+                list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                list.RSSetViewports(&[D3D12_VIEWPORT {
+                    Width: 1.0,
+                    Height: 1.0,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]);
+                list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1,
+                    bottom: 1,
+                }]);
+                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.IASetVertexBuffers(
+                    0,
+                    Some(&[D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: vb.GetGPUVirtualAddress(),
+                        SizeInBytes: 4 * words.len() as u32,
+                        StrideInBytes: 32,
+                    }]),
+                );
+                list.DrawInstanced(3, 1, 0, 0);
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(
+                            D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::transmute_copy(&target),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            },
+                        ),
+                    },
+                }]);
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                Width: 1,
+                                Height: 1,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&target),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: 0,
+                    },
+                };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.Close().map_err(err)?;
+                queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+                let fence: ID3D12Fence =
+                    device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+                queue.Signal(&fence, 1).map_err(err)?;
+                let start = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 {
+                    if let Err(e) = device.GetDeviceRemovedReason() {
+                        return Err(format!("device removed: {e}"));
+                    }
+                    if start.elapsed().as_secs() > 60 {
+                        return Err("the draw did not complete".to_owned());
+                    }
+                    std::thread::yield_now();
+                }
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).map_err(err)?;
+                let out = std::ptr::read(p.cast::<[f32; 4]>());
+                back.Unmap(0, None);
+                Ok(out)
+            }
+        }
+
+        /// The vertex buffer format of `vs`'s value (row 1 of its inputs).
+        fn value_format(vs: &HostShader) -> DXGI_FORMAT {
+            let c = crate::dxbc::Container::parse(&vs.dxil).expect("container");
+            let sig = super::super::super::signature(
+                c.part(crate::dxbc::FourCC::ISG1).expect("ISG1").data,
+            )
+            .expect("signature");
+            match sig.iter().find(|e| e.row == Some(1)).map(|e| e.comp) {
+                Some(9) => DXGI_FORMAT_R32G32B32A32_FLOAT,
+                _ => DXGI_FORMAT_R32G32B32A32_UINT,
+            }
+        }
+
+        fn close(got: [f32; 4], want: [f32; 4]) -> bool {
+            // The interpolated channel within rounding; the per-vertex ones exactly.
+            (got[0] - want[0]).abs() <= 1e-4 * want[0].abs() && got[1..] == want[1..]
+        }
+
+        /// The values an input reads interpolated, at P10 and P20 and at the provoking vertex
+        /// are the same with barycentrics emulated (through the geometry stage) as read
+        /// natively, and as the vertices hold, for float and integer inputs: every corner of
+        /// the emulation is a copy of ours, none depends on the provoking-vertex convention,
+        /// and none reads as zero.
+        #[test]
+        fn emulated_barycentrics_read_what_native_ones_do() {
+            let _one = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let want = expected();
+            let mut ran = 0;
+            for (label, warp) in [("hardware", false), ("warp", true)] {
+                let host = match device(warp) {
+                    Ok(host) => host,
+                    Err(e) => {
+                        eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                        continue;
+                    }
+                };
+                for comp in [9u8, 5] {
+                    let vs = vertex(comp);
+                    let ps = pixel(comp, true);
+                    let gs = barycentric_gs(&vs.dxil, &ps.dxil).expect("geometry stage");
+                    validate(&gs);
+                    let got = draw(&host, &vs, Some(&gs), &ps)
+                        .unwrap_or_else(|e| panic!("{label}, emulated: {e}"));
+                    assert!(
+                        close(got, want),
+                        "{label}, component type {comp}, emulated: {got:?}, want {want:?}"
+                    );
+                    if has_barycentrics(&host) {
+                        let ps = pixel(comp, false);
+                        let native = draw(&host, &vs, None, &ps)
+                            .unwrap_or_else(|e| panic!("{label}, native: {e}"));
+                        assert!(
+                            close(native, want),
+                            "{label}, component type {comp}, native: {native:?}, want {want:?}"
+                        );
+                        assert!(
+                            close(got, native),
+                            "{label}, component type {comp}: emulated {got:?}, native {native:?}"
+                        );
+                    } else {
+                        eprintln!("{label}: no native barycentrics; the native draw skipped");
+                    }
+                }
+                ran += 1;
+            }
+            assert!(ran > 0, "no SM 6.6 device");
+        }
     }
 }
