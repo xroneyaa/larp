@@ -3541,6 +3541,9 @@ pub(crate) struct HostList {
     /// The mesh emulation's arguments are in the indirect argument state for the open run
     /// ([`HostList::hold_mesh_args`]): [`HostList::end_mesh_runs`] moves them back.
     mesh_args_held: std::sync::atomic::AtomicBool,
+    /// The host list before this one, kept open while a run hoisted into it goes on
+    /// ([`HostList::hoist_into`]): its address, 0 for none.
+    mesh_pre: std::sync::atomic::AtomicUsize,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -8051,6 +8054,7 @@ impl Host {
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 mesh_runs: std::sync::atomic::AtomicU64::new(0),
                 mesh_args_held: std::sync::atomic::AtomicBool::new(false),
+                mesh_pre: std::sync::atomic::AtomicUsize::new(0),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
@@ -12705,9 +12709,31 @@ impl HostList {
     /// work came between its draws.
     pub(crate) fn end_mesh_runs(&self) {
         self.mesh_runs.fetch_add(1, Ordering::Relaxed);
+        // a run hoisted into the list before: its end there, and that list closed
+        let pre = self.mesh_pre.swap(0, Ordering::Relaxed);
+        if pre != 0 {
+            // SAFETY: the list before, in its title list's earlier parts, which take no new
+            // part while a run is open (each command that cuts a list ends the run first).
+            let pre = unsafe { &*(pre as *const HostList) };
+            pre.end_mesh_runs();
+            pre.close();
+        }
         if self.mesh_args_held.swap(false, Ordering::Relaxed) {
             crate::mesh_emu::release_args(self);
         }
+    }
+
+    /// The open run's dispatches go on in `pre`, the host list before this one, still open
+    /// (`crate::list` `split_for_mesh`); [`HostList::end_mesh_runs`] closes it.
+    pub(crate) fn hoist_into(&self, pre: &HostList) {
+        self.mesh_pre.store(std::ptr::from_ref(pre) as usize, Ordering::Relaxed);
+    }
+
+    /// The open host list before this one that the open run records its dispatches into.
+    pub(crate) fn mesh_pre(&self) -> Option<&HostList> {
+        let pre = self.mesh_pre.load(Ordering::Relaxed);
+        // SAFETY: as in `end_mesh_runs`: set only while the run is open.
+        (pre != 0).then(|| unsafe { &*(pre as *const HostList) })
     }
 
     /// The open run left the mesh emulation's arguments in the indirect argument state on the
@@ -19602,6 +19628,7 @@ pub(crate) mod pix_test_support {
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             mesh_runs: std::sync::atomic::AtomicU64::new(0),
             mesh_args_held: std::sync::atomic::AtomicBool::new(false),
+            mesh_pre: std::sync::atomic::AtomicUsize::new(0),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),

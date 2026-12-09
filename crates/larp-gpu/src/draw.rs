@@ -435,6 +435,8 @@ pub(crate) struct State {
     /// The run of single-record indirect mesh draws open, one prep for all of them
     /// (`crate::mesh_emu::Run`).
     mesh_run: Option<crate::mesh_emu::Run>,
+    /// The open regions run asks its list to be split (`crate::list` `split_for_mesh`).
+    mesh_split: bool,
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
@@ -811,6 +813,10 @@ struct UploadBlock {
     /// offset there and the host GPU address. Made at the first bind, and
     /// again after a cut (the part before keeps its own memory).
     copy: Option<(ID3D12Resource, u64, u64)>,
+    /// The host list `copy` is in, and the copy in the list before while a hoisted run
+    /// records into both (`crate::list` `split_for_mesh`).
+    copy_list: u64,
+    pre: Option<(u64, ID3D12Resource, u64, u64)>,
 }
 
 /// Root views bound inside a list's upload block, and their bytes, since
@@ -2498,6 +2504,7 @@ impl State {
             host_pipeline,
             host_roots,
             mesh_run,
+            mesh_split,
             sent: _,
             host_heaps,
             heap_tables,
@@ -2561,6 +2568,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *mesh_run = None;
+        *mesh_split = false;
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
@@ -2597,7 +2605,7 @@ impl State {
     /// `allocate_upload`).
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
         if len > 0 {
-            self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
+            self.upload_blocks.push(UploadBlock { start: at, len, copy: None, copy_list: 0, pre: None });
         }
     }
 
@@ -2613,12 +2621,28 @@ impl State {
     /// submitted, once per block and host list.
     fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
         let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
-        if block.copy.is_none() {
+        let id = list.id();
+        if block.copy.is_some() && block.copy_list != id {
+            // a hoisted run binds into two host lists: each its own copy
+            if block.pre.as_ref().is_none_or(|p| p.0 != id) {
+                let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
+                list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
+                block.pre = Some((id, buffer.to_owned(), offset, gpu));
+            }
+        } else if block.copy.is_none() {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
             block.copy = Some((buffer.to_owned(), offset, gpu));
+            block.copy_list = id;
         }
-        let (buffer, offset, gpu) = block.copy.as_ref()?;
+        let pre = block.pre.as_ref().filter(|p| p.0 == id && block.copy_list != id);
+        let (buffer, offset, gpu) = match pre {
+            Some((_, b, o, g)) => (b, o, g),
+            None => {
+                let (b, o, g) = block.copy.as_ref()?;
+                (b, o, g)
+            }
+        };
         let into = address - block.start;
         #[cfg(feature = "diagnostics")]
         {
@@ -3053,7 +3077,10 @@ impl State {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         for block in &mut self.upload_blocks {
-            block.copy = None;
+            // the copy made for the part before goes on serving it while a hoisted run
+            // records into it (`crate::list` `split_for_mesh`)
+            block.pre = block.copy.take().map(|(b, o, g)| (block.copy_list, b, o, g));
+            block.copy_list = 0;
         }
         self.set_again(list);
     }
@@ -4628,7 +4655,7 @@ impl State {
                 let host: Host = match block {
                     // A view inside a block the list handed out: the
                     // block's bytes in the list's upload memory.
-                    Some(UploadBlock { start, len, copy: Some((buffer, offset, gpu)) })
+                    Some(UploadBlock { start, len, copy: Some((buffer, offset, gpu)), .. })
                         if what != "uav" && (what == "srv" || (gpu + address - start) % 256 == 0) =>
                     {
                         let into = address - start;
@@ -5359,6 +5386,29 @@ impl State {
         true
     }
 
+    /// Whether the open regions run asked for its list to be split, the ask taken.
+    pub(crate) fn take_mesh_split(&mut self) -> bool {
+        std::mem::take(&mut self.mesh_split)
+    }
+
+    /// The title list was split for the open run (`crate::list` `split_for_mesh`): the run goes
+    /// on in `list`, whose draws wait once for the dispatches in the list before.
+    pub(crate) fn mesh_split_done(&mut self, list: &HostList) {
+        let Some(run) = self.mesh_run.as_mut() else { return };
+        run.rekey(list.id(), list.mesh_runs());
+        if let Some(b) = crate::mesh_emu::buffers() {
+            b.before_draw(list);
+        }
+    }
+
+    /// The next bind sets heaps, root signatures and pipeline again: it binds into another
+    /// host list than the last.
+    fn other_list(&mut self) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+    }
+
     /// After an emulated mesh dispatch: the next bind sets its root signature and pipeline
     /// again, and the title's topology is the list's again.
     fn emulated_done(&mut self, list: &HostList) {
@@ -5474,10 +5524,13 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+        // a hoisted run's prep and dispatches are in the list before: the records there
+        let rec = list.mesh_pre().unwrap_or(list);
+        args.refresh(rec, arguments, len, Ask::sized(Who::Indirect, len));
         if let Some((s, at)) = counter {
-            s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
+            s.refresh(rec, *at, 4, Ask::sized(Who::Indirect, 4));
         }
+        rec.keep(&args.buffer);
         // SAFETY: live host copies.
         let start = |s: &crate::shadow::Shadow| unsafe { s.buffer.GetGPUVirtualAddress() };
         let records = (start(args), args.offset(arguments));
@@ -5498,6 +5551,32 @@ impl State {
             // part of its own: no wait for the draw before; the output is common again at the
             // run's end (`crate::mesh_emu::release_args`)
             let regions = self.mesh_run.as_ref().is_some_and(crate::mesh_emu::Run::regions);
+            if regions && let Some(pre) = list.mesh_pre() {
+                // hoisted: the dispatch into the list before, the draw here behind the one wait
+                // at this list's start (`Self::mesh_split_done`)
+                self.other_list();
+                let mut ran = self.emulated_compute(pre, e, b, 0, slot + 1);
+                if ran {
+                    // SAFETY: an open list with the compute step bound; our arguments.
+                    unsafe { pre.list.ExecuteIndirect(&dispatch, 1, &b.args, at, None, 0) };
+                    self.other_list();
+                    ran = self.emulated_draw(list, p, e, b, slot + 1);
+                    if ran {
+                        let draw_at = at + crate::mesh_emu::DRAW_ARGS_AT;
+                        // SAFETY: an open list with the draw step bound; our arguments.
+                        unsafe { list.list.ExecuteIndirect(&draw, 1, &b.args, draw_at, None, 0) };
+                    }
+                } else {
+                    why("mesh emulation: the compute step could not be bound");
+                }
+                self.emulated_done(list);
+                if ran {
+                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                }
+                return ran;
+            }
+            // the run's second draw: from its third on, hoisted
+            self.mesh_split = regions && slot == 1 && crate::perf_flags::mesh_hoist();
             let mut ran = self.emulated_compute(list, e, b, 0, if regions { slot + 1 } else { 0 });
             if ran {
                 if !regions {

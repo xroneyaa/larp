@@ -233,6 +233,11 @@ impl Run {
         self.key == key && self.count < RUN_SLOTS
     }
 
+    /// The run goes on in another host list (`crate::list` `split_for_mesh`): its key there.
+    pub(crate) fn rekey(&mut self, list: u64, runs: u64) {
+        self.key = (list, runs, self.key.2);
+    }
+
     /// Whether its dispatches have their own parts of the output: each names its entry of the
     /// region table (its slot + 1) in `b0`, and writes without waiting for the draw before.
     pub(crate) fn regions(&self) -> bool {

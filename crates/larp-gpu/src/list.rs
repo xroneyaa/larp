@@ -655,6 +655,39 @@ fn end_at_write_with(
     write(WRITE_ENDED);
 }
 
+/// A regions run of the mesh emulation (`crate::mesh_emu::Run`) took its second draw on list
+/// `this`: the host list so far stays open for the run's dispatches, and the title's calls
+/// record into a new host list from here on, which takes what the title set so far, as at a
+/// wait ([`cut`]). Its first thing is one wait for the output the dispatches write; each draw
+/// of the run after that records its dispatch into the list before and its draw here
+/// (`crate::draw::State::execute_indirect`), so the dispatches run together instead of each
+/// behind the draw before. The run's end closes the list before
+/// (`crate::host::HostList::end_mesh_runs`).
+fn split_for_mesh(this: This) {
+    // SAFETY: the title passes one of our lists; a list is recorded by one thread at a time
+    // and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else { return };
+    if current.mesh_pre().is_some() {
+        return;
+    }
+    let Some(fresh) = fresh_list() else { return };
+    // The title's queries open here go on in the next part.
+    let open = crate::query::hand_over(current);
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    let (Some(host), Some(pre)) = (list.host.as_ref(), list.earlier.last()) else { return };
+    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.replay(host);
+    crate::query::take_over(host, open);
+    host.hoist_into(&pre.host);
+    state.mesh_split_done(host);
+    drop(state);
+    replay_open_pix_if(list, host, crate::pix::forward_enabled());
+}
+
 /// Whether title list `list` recorded a wait for a memory value: then a
 /// submission gives it to its queue part by part ([`detach_parts`]).
 fn waits_in(list: &List) -> bool {
@@ -2447,12 +2480,17 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        let mut split = false;
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
+            split = s.take_mesh_split();
         });
+        if split {
+            split_for_mesh(this);
+        }
     } else {
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(

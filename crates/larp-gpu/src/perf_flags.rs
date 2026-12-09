@@ -37,6 +37,15 @@ pub(crate) fn mesh_regions() -> bool {
     env_bool(&ON, "LARP_MESH_REGIONS", "each mesh dispatch of a run its own part of the output")
 }
 
+/// `LARP_MESH_HOIST` (on unless `0`/`off`): a regions run of three or more draws records its
+/// dispatches into the host list before (kept open) and its draws into a new one, one wait
+/// between them (`crate::list` `split_for_mesh`): the dispatches run together, not one draw at a
+/// time.
+pub(crate) fn mesh_hoist() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MESH_HOIST", "a mesh run's dispatches ahead of its draws, one wait")
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
