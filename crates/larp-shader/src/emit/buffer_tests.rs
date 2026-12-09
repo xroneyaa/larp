@@ -304,6 +304,7 @@ mod gpu {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            emulate_mesh: false,
         })
         .expect("lower");
         check(&l);
@@ -322,6 +323,7 @@ mod gpu {
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
+            mesh_emu: None,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();

@@ -84,6 +84,8 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// A mesh program lowered to compute ([`Parts::emulate_mesh`]): its output layout.
+    pub mesh_emu: Option<super::MeshEmu>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -97,6 +99,9 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+    /// Mesh: lower to a compute program writing its vertices and primitives to a buffer
+    /// (`super::mesh_emu`) for hosts without mesh shaders.
+    pub emulate_mesh: bool,
 }
 
 enum Stop {
@@ -217,6 +222,46 @@ fn buffer_format(format: u8) -> Option<(&'static [u32], Numeric)> {
 fn half_shift(width: u32) -> u32 {
     debug_assert!(matches!(width, 10 | 11 | 16), "{width}-bit float");
     if width == 16 { 0 } else { 15 - width }
+}
+
+/// An emulated mesh program's values made in the entry block ([`Lower::mesh_emu_init`]).
+struct MeshEmuVals {
+    uav: V,
+    local_group: V,
+    group_base: V,
+    flat_lt_verts: Option<V>,
+    flat_lt_prims: Option<V>,
+    index_bytes: u32,
+    vertex_stride_bytes: u32,
+    prim_offset_bytes: u32,
+    prim_stride_bytes: u32,
+}
+
+/// A mesh program lowered to compute (`super::mesh_emu`).
+struct MeshEmuState {
+    threads: u32,
+    max_vertices: u32,
+    max_primitives: u32,
+    topology: u8,
+    vertex_sigs: Vec<SigElement>,
+    vertex_offsets: Vec<u32>,
+    vertex_dwords: u32,
+    prim_sigs: Vec<SigElement>,
+    prim_offsets: Vec<u32>,
+    prim_dwords: u32,
+    reads_group_id: bool,
+    vals: Option<MeshEmuVals>,
+}
+
+/// Dword offsets of `sigs` packed one after another, and their total.
+fn pack_offsets(sigs: &[SigElement]) -> (Vec<u32>, u32) {
+    let mut offsets = Vec::with_capacity(sigs.len());
+    let mut next = 0u32;
+    for e in sigs {
+        offsets.push(next);
+        next += u32::from(e.cols);
+    }
+    (offsets, next)
 }
 
 /// Who reads each value of a program, and which descriptors each load's dwords make; built once
@@ -687,6 +732,8 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// A mesh program lowered to compute and buffer stores ([`Parts::emulate_mesh`]).
+    mesh_emu: Option<MeshEmuState>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
     /// IR blocks in which the lowering put a group barrier.
@@ -2496,6 +2543,21 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_mesh_emulation`].
+    static MESH_EMU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with mesh programs lowered to compute ([`super::translate_mesh_emulated`]).
+pub(super) fn with_mesh_emulation<R>(f: impl FnOnce() -> R) -> R {
+    let was = MESH_EMU.replace(true);
+    let r = f();
+    MESH_EMU.set(was);
+    r
+}
+
+/// Whether this thread lowers mesh programs to compute ([`with_mesh_emulation`]).
+pub(super) fn mesh_emulated() -> bool {
+    MESH_EMU.get()
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -3041,15 +3103,39 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::new();
+        let mut mesh_emu = None;
         if let StageIo::Ms(ms) = &x.native.io {
-            s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
-            s.mesh = Some(super::shader::Mesh {
-                max_vertices: ms.max_vertices,
-                max_primitives: ms.max_primitives,
-                topology: ms.topology,
-            });
+            if x.emulate_mesh {
+                // A compute program: no signatures; the outputs go to the buffer.
+                s.inputs.clear();
+                s.outputs.clear();
+                s.prims.clear();
+                let (vertex_offsets, vertex_dwords) = pack_offsets(&x.outputs);
+                let (prim_offsets, prim_dwords) = pack_offsets(&x.prims);
+                mesh_emu = Some(MeshEmuState {
+                    threads: ms.threads,
+                    max_vertices: ms.max_vertices,
+                    max_primitives: ms.max_primitives,
+                    topology: ms.topology,
+                    vertex_sigs: x.outputs.clone(),
+                    vertex_offsets,
+                    vertex_dwords,
+                    prim_sigs: x.prims.clone(),
+                    prim_offsets,
+                    prim_dwords,
+                    reads_group_id: false,
+                    vals: None,
+                });
+            } else {
+                s.prims = x.prims.clone();
+                s.mesh = Some(super::shader::Mesh {
+                    max_vertices: ms.max_vertices,
+                    max_primitives: ms.max_primitives,
+                    topology: ms.topology,
+                });
+            }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -3200,6 +3286,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            mesh_emu,
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: &fixed.every,
@@ -3837,6 +3924,9 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        if self.mesh_emu.is_some() {
+            self.mesh_emu_init().map_err(|w| unsupported(0, w))?;
+        }
         self.inputs()?;
         if self.s.pixel && QUAD_MASK.get() {
             let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
@@ -3846,6 +3936,9 @@ impl<'a> Lower<'a> {
         }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
+            self.block[order[0]] = Some(self.cur);
+        } else if self.mesh_emu.is_some() {
+            self.mesh_emu_prologue();
             self.block[order[0]] = Some(self.cur);
         }
         for &b in &order {
@@ -3952,6 +4045,34 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        let mesh_emu = self.mesh_emu.take().map(|m| {
+            let to_outputs = |sigs: Vec<SigElement>, offsets: Vec<u32>| {
+                sigs.into_iter()
+                    .zip(offsets)
+                    .map(|(s, dword_offset)| super::MeshOutput {
+                        name: s.name,
+                        index: s.index,
+                        kind: s.kind,
+                        comp: s.comp,
+                        interp: s.interp,
+                        row: s.row,
+                        col: s.col,
+                        cols: s.cols,
+                        dword_offset,
+                    })
+                    .collect()
+            };
+            super::MeshEmu {
+                threads: m.threads,
+                max_vertices: m.max_vertices,
+                max_primitives: m.max_primitives,
+                vertex_dwords: m.vertex_dwords,
+                prim_dwords: m.prim_dwords,
+                reads_group_id: m.reads_group_id,
+                vertex_outputs: to_outputs(m.vertex_sigs, m.vertex_offsets),
+                prim_outputs: to_outputs(m.prim_sigs, m.prim_offsets),
+            }
+        });
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -3971,6 +4092,7 @@ impl<'a> Lower<'a> {
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            mesh_emu,
             dxil,
             user_data,
             samplers: self.samplers,
@@ -4054,6 +4176,9 @@ impl<'a> Lower<'a> {
             }
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
+                if self.mesh_emu.is_some() {
+                    return Val::I32(self.mesh_emu_group());
+                }
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
                     unreachable!()
                 };
@@ -4265,6 +4390,7 @@ impl<'a> Lower<'a> {
         }
         if barycentrics_emulated() {
             // An ordinary input of ours, interpolated in the same mode: the geometry stage
+            // (or an emulated mesh draw's unpack vertex program)
             // writes each corner's weight 1, the others 0.
             let ours = |e: &SigElement| e.kind == 0 && e.name == EMULATED_BARYCENTRICS;
             let id = match self.s.inputs.iter().position(|e| ours(e) && e.interp == mode) {
@@ -6546,7 +6672,7 @@ impl<'a> Lower<'a> {
     /// the console's wave size (lanes are thread ids in group order there).
     /// Pixel lanes match only within a quad.
     fn cross_lane(&mut self, quad: bool) -> Result<(), Why> {
-        if self.s.mesh.is_some() {
+        if self.is_mesh() {
             // shortcut: no wave size for mesh shaders in SM 6.6, so host
             // lanes cannot follow the console's; emulate through group-shared
             // memory if mesh programs turn out to need these.
@@ -6704,6 +6830,270 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// A mesh program, run as one (`s.mesh`) or lowered to compute (`mesh_emu`).
+    fn is_mesh(&self) -> bool {
+        self.s.mesh.is_some() || self.mesh_emu.is_some()
+    }
+
+    /// Emulated mesh: checks the limits and makes the group's place in the output buffer.
+    /// Maxima past the lane count come down to it (lane n writes vertex n and primitive n
+    /// alone).
+    fn mesh_emu_init(&mut self) -> Result<(), Why> {
+        let m = self.mesh_emu.as_ref().expect("mesh emu");
+        let (threads, raw_verts, raw_prims, topology, vertex_dwords, prim_dwords) =
+            (m.threads, m.max_vertices, m.max_primitives, m.topology, m.vertex_dwords, m.prim_dwords);
+        if topology != 2 {
+            return Err("a mesh shader not drawing triangles");
+        }
+        if threads == 0 || threads > 1024 || raw_verts > 256 || raw_prims > 256 {
+            return Err("a mesh shader beyond the host's limits");
+        }
+        let max_vertices = raw_verts.min(threads);
+        let max_primitives = raw_prims.min(threads);
+        if max_vertices == 0 || max_primitives == 0 {
+            return Err("an empty mesh shader output");
+        }
+        let index_bytes = max_primitives * 4;
+        let vertex_stride_bytes = vertex_dwords * 4;
+        let prim_offset_bytes = index_bytes + max_vertices * vertex_stride_bytes;
+        let prim_stride_bytes = prim_dwords * 4;
+        let group_bytes = prim_offset_bytes + max_primitives * prim_stride_bytes;
+        let e = self.s.entry;
+        let i32t = self.s.t.i32;
+        let uav = self.s.emu_uav_handle();
+        let k0 = self.s.m.i32(0);
+        let local_group = self.s.op(e, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let flat = self.mesh_thread();
+        let group_stride = self.s.m.i32(group_bytes);
+        let group_base = self.s.m.bin(e, Bin::Mul, local_group, group_stride);
+        let flat_lt_verts = (threads > max_vertices).then(|| {
+            let mv = self.s.m.i32(max_vertices);
+            self.s.m.cmp(e, pred::IULT, flat, mv)
+        });
+        let flat_lt_prims = (threads > max_primitives).then(|| {
+            let mp = self.s.m.i32(max_primitives);
+            self.s.m.cmp(e, pred::IULT, flat, mp)
+        });
+        let m = self.mesh_emu.as_mut().expect("mesh emu");
+        m.max_vertices = max_vertices;
+        m.max_primitives = max_primitives;
+        m.vals = Some(MeshEmuVals {
+            uav,
+            local_group,
+            group_base,
+            flat_lt_verts,
+            flat_lt_prims,
+            index_bytes,
+            vertex_stride_bytes,
+            prim_offset_bytes,
+            prim_stride_bytes,
+        });
+        Ok(())
+    }
+
+    fn mesh_emu_vals(&self) -> &MeshEmuVals {
+        self.mesh_emu.as_ref().expect("mesh emu").vals.as_ref().expect("mesh emu init")
+    }
+
+    /// Emulated mesh: every primitive of the group starts culled (bit 31), so slots no
+    /// lane exports draw nothing rather than what the buffer held.
+    fn mesh_emu_prologue(&mut self) {
+        let (group_base, flat_lt_prims) = {
+            let v = self.mesh_emu_vals();
+            (v.group_base, v.flat_lt_prims)
+        };
+        let flat = self.mesh_thread();
+        let at = self.begin_guarded(flat_lt_prims);
+        let c = self.cur;
+        let k2 = self.s.m.i32(2);
+        let byte_off = self.s.m.bin(c, Bin::Shl, flat, k2);
+        let addr = self.s.m.bin(c, Bin::Add, group_base, byte_off);
+        let culled = self.s.m.i32(0x8000_0000);
+        self.emu_store(addr, &[culled]);
+        self.end_guarded(at, &[]);
+    }
+
+    /// Emulated mesh: `rawBufferStore` of up to four dwords at byte `addr` of the output UAV.
+    fn emu_store(&mut self, addr: V, values: &[V]) {
+        debug_assert!((1..=4).contains(&values.len()));
+        let uav = self.mesh_emu_vals().uav;
+        let undef = self.s.m.undef(self.s.t.i32);
+        let mut v = [undef; 4];
+        v[..values.len()].copy_from_slice(values);
+        let mask = self.s.m.i8((1u8 << values.len()) - 1);
+        let align4 = self.s.m.i32(4);
+        let void = self.s.t.void;
+        self.s.op(
+            self.cur,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, addr, undef, v[0], v[1], v[2], v[3], mask, align4],
+        );
+    }
+
+    fn combine_guards(&mut self, a: Option<V>, b: Option<V>) -> Option<V> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(self.s.m.bin(self.cur, Bin::And, x, y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+
+    /// Emulated mesh: the console's group id (times [`Parts::mesh_stride`]). The host
+    /// dispatches chunks: `b0` in `MESH_EMU_SPACE` holds the chunk's first group, or
+    /// [`super::INDIRECT_SLOT_MAP_FLAG`] when the group comes from the slot map (`t0`,
+    /// one dword per host group) an indirect draw's prep pass wrote.
+    fn mesh_emu_group(&mut self) -> V {
+        let local_group = self.mesh_emu_vals().local_group;
+        self.mesh_emu.as_mut().expect("mesh emu").reads_group_id = true;
+        let cbv = self.s.emu_cbv_handle();
+        let srv = self.s.emu_srv_handle();
+        let i32t = self.s.t.i32;
+        let c = self.cur;
+        let k0 = self.s.m.i32(0);
+        let base_ret = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[cbv, k0]);
+        let base = self.s.m.extract(c, base_ret, 0);
+        let flag = self.s.m.i32(super::INDIRECT_SLOT_MAP_FLAG);
+        let is_map = self.s.m.cmp(c, pred::EQ, base, flag);
+        let g_add = self.s.m.bin(c, Bin::Add, local_group, base);
+        let at = self.begin_guarded(Some(is_map));
+        let m = self.cur;
+        let k2 = self.s.m.i32(2);
+        let off = self.s.m.bin(m, Bin::Shl, local_group, k2);
+        let undef = self.s.m.undef(i32t);
+        let mask1 = self.s.m.i8(1);
+        let align4 = self.s.m.i32(4);
+        let r = self.s.op(m, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[srv, off, undef, mask1, align4]);
+        let f = self.s.m.extract(m, r, 0);
+        let g_map = self.s.m.cast(m, Cast::Bitcast, f, i32t);
+        let g = self.end_guarded(at, &[(g_map, g_add)])[0];
+        let n = self.s.m.i32(self.x.mesh_stride);
+        self.s.m.bin(self.cur, Bin::Mul, g, n)
+    }
+
+    /// Emulated mesh: `exp prim` as the lane's index word (`v0 | v1 << 10 | v2 << 20`, bit 31
+    /// culled). A primitive naming a vertex no lane writes is culled, as by [`Self::emit_indices`].
+    fn emit_indices_emu(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
+        let v = e.values[0].ok_or("a primitive export without its indices")?;
+        let x = self.i32_of(v)?;
+        let (group_base, flat_lt_prims) = {
+            let v = self.mesh_emu_vals();
+            (v.group_base, v.flat_lt_prims)
+        };
+        let written = self.mesh_emu.as_ref().expect("mesh emu").max_vertices;
+        let guard = self.combine_guards(guard, flat_lt_prims);
+        let flat = self.mesh_thread();
+        let at = self.begin_guarded(guard);
+        let c = self.cur;
+        let z = self.s.m.i32(0);
+        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+        let n = self.s.m.i32(written);
+        let mut packed = z;
+        for k in 0..3u32 {
+            let (shift, mask) = (self.s.m.i32(10 * k), self.s.m.i32(super::corner_index_mask()));
+            let i = self.s.m.bin(c, Bin::LShr, x, shift);
+            let i = self.s.m.bin(c, Bin::And, i, mask);
+            let past = self.s.m.cmp(c, pred::IUGE, i, n);
+            culled = self.s.m.bin(c, Bin::Or, culled, past);
+            let placed = self.s.m.bin(c, Bin::Shl, i, shift);
+            packed = self.s.m.bin(c, Bin::Or, packed, placed);
+        }
+        let cull_word = self.s.m.i32(0x8000_0000);
+        let word = self.s.m.select(c, culled, cull_word, packed);
+        let k2 = self.s.m.i32(2);
+        let byte_off = self.s.m.bin(c, Bin::Shl, flat, k2);
+        let addr = self.s.m.bin(c, Bin::Add, group_base, byte_off);
+        self.emu_store(addr, &[word]);
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
+    /// Emulated mesh: the lane's vertex (or per-primitive) channels into its record in the
+    /// output buffer, adjacent dwords four to a store.
+    fn store_mesh_emu_outputs(
+        &mut self,
+        guard: Option<V>,
+        primitive: bool,
+        stores: &[(usize, u8, Value, Option<bool>)],
+    ) -> Result<(), Why> {
+        if stores.is_empty() {
+            return Ok(());
+        }
+        let mut items: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(stores.len());
+        for &(id, col, value, half) in stores {
+            let x = self.i32_of(value)?;
+            let m = self.mesh_emu.as_mut().expect("mesh emu");
+            let (sigs, offsets) = if primitive {
+                (&mut m.prim_sigs, &m.prim_offsets)
+            } else {
+                (&mut m.vertex_sigs, &m.vertex_offsets)
+            };
+            sigs[id].usage |= 1 << col;
+            items.push((offsets[id] + u32::from(col), x, half));
+        }
+        // a later store of the same slot wins (stable sort keeps their order)
+        items.sort_by_key(|&(slot, _, _)| slot);
+        let mut deduped: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(items.len());
+        for item in items {
+            match deduped.last_mut() {
+                Some(last) if last.0 == item.0 => *last = item,
+                _ => deduped.push(item),
+            }
+        }
+        let (group_base, bound_guard, base_offset, stride_bytes) = {
+            let v = self.mesh_emu_vals();
+            if primitive {
+                (v.group_base, v.flat_lt_prims, v.prim_offset_bytes, v.prim_stride_bytes)
+            } else {
+                (v.group_base, v.flat_lt_verts, v.index_bytes, v.vertex_stride_bytes)
+            }
+        };
+        let guard = self.combine_guards(guard, bound_guard);
+        let flat = self.mesh_thread();
+        let at = self.begin_guarded(guard);
+        let c = self.cur;
+        let mut converted = Vec::with_capacity(deduped.len());
+        for (slot, mut x, half) in deduped {
+            if let Some(high) = half {
+                // An f16 half, a 32-bit float in the buffer.
+                if high {
+                    let k16 = self.s.m.i32(16);
+                    x = self.s.m.bin(c, Bin::LShr, x, k16);
+                }
+                let f32t = self.s.t.f32;
+                let f = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                x = self.as_int(f);
+            }
+            converted.push((slot, x));
+        }
+        let stride = self.s.m.i32(stride_bytes);
+        let rel = self.s.m.bin(c, Bin::Mul, flat, stride);
+        let base_k = self.s.m.i32(base_offset);
+        let off = self.s.m.bin(c, Bin::Add, base_k, rel);
+        let rec_base = self.s.m.bin(c, Bin::Add, group_base, off);
+        let mut idx = 0;
+        while idx < converted.len() {
+            let start = converted[idx].0;
+            let mut len = 1usize;
+            while len < 4 && idx + len < converted.len() && converted[idx + len].0 == start + len as u32 {
+                len += 1;
+            }
+            let addr = if start == 0 {
+                rec_base
+            } else {
+                let disp = self.s.m.i32(start * 4);
+                self.s.m.bin(c, Bin::Add, rec_base, disp)
+            };
+            let values: Vec<V> = converted[idx..idx + len].iter().map(|v| v.1).collect();
+            self.emu_store(addr, &values);
+            idx += len;
+        }
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
     /// Mesh: the thread's index in the group, which is its vertex and
     /// primitive index.
     fn mesh_thread(&mut self) -> V {
@@ -6729,7 +7119,7 @@ impl<'a> Lower<'a> {
     }
 
     fn lane_index(&mut self) -> V {
-        if self.s.mesh.is_some() {
+        if self.is_mesh() {
             // The console's lane: mesh code reads no other lanes, so host
             // waves need not match the console's.
             let f = self.mesh_thread();
@@ -7219,7 +7609,7 @@ impl<'a> Lower<'a> {
             let quad = quad_swizzle(offset);
             // Mesh: host quads are threads 4n..4n+3 of a 1D group, as the
             // console's, so quad-local swizzles read through quad operations.
-            let mesh_quad = self.s.mesh.is_some() && quad;
+            let mesh_quad = self.is_mesh() && quad;
             if !mesh_quad {
                 self.cross_lane(quad)?;
             }
@@ -10479,7 +10869,7 @@ impl<'a> Lower<'a> {
         let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("a DPP operand")?)?;
         // Quad permutations and DPP8 stay in groups the pixel layout shares.
         let quad = matches!(dpp, Dpp::Row { ctrl: 0..=0xFF, .. });
-        let mesh_quad = self.s.mesh.is_some() && quad;
+        let mesh_quad = self.is_mesh() && quad;
         if !mesh_quad {
             self.cross_lane(quad)?;
         }
@@ -12611,7 +13001,7 @@ impl<'a> Lower<'a> {
                         return Err("v_mbcnt of a mask that is no ballot (console lane layout)");
                     }
                     self.s.flags |= flags::WAVE_OPS;
-                } else if self.s.mesh.is_none() {
+                } else if !self.is_mesh() {
                     self.cross_lane(false)?;
                 }
                 let mut lane = self.console_lane();
@@ -13122,8 +13512,9 @@ impl<'a> Lower<'a> {
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
         if barycentrics_emulated() {
             // Every corner, 0 included, is a constant copy of ours that the geometry stage
-            // fills with that corner's value, so no corner depends on how the element itself
-            // is interpolated or on which vertex is the provoking one.
+            // (or an emulated mesh draw's unpack vertex program) fills with that corner's
+            // value, so no corner depends on how the element itself is interpolated or on
+            // which vertex is the provoking one.
             let e = &self.s.inputs[id];
             let name = format!("{EMULATED_CORNER}{k}_{}", e.name);
             let index = e.index;
@@ -13695,7 +14086,7 @@ impl<'a> Lower<'a> {
                 // of the coordinates the host's sampler takes (a cube's direction, not the array
                 // layer). A bias scales both gradients by 2^bias: the level they select is the
                 // one the bias moves to, and their ratio (anisotropy) is kept.
-                60 | 61 if self.s.threads.is_some() && self.s.mesh.is_none() => {
+                60 | 61 if self.s.threads.is_some() && !self.is_mesh() => {
                     self.cross_lane(false)?;
                     let bias = if op == 61 { Some(read_bias(self)?) } else { None };
                     let mut lanes: [Vec<V>; 3] = Default::default();
@@ -14724,7 +15115,7 @@ impl<'a> Lower<'a> {
             return Err("a compressed export");
         }
         let guard = self.guard(b, i)?;
-        let mesh = self.s.mesh.is_some();
+        let mesh = self.is_mesh();
         let c = self.cur;
         if let Some(g) = guard
             && !mesh
@@ -14748,6 +15139,9 @@ impl<'a> Lower<'a> {
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
         }
         if mesh && e.target == Target::Primitive {
+            if self.mesh_emu.is_some() {
+                return self.emit_indices_emu(e, guard);
+            }
             return self.emit_indices(e, guard);
         }
         let param_row = |usage: Usage, row: u8| match usage {
@@ -14760,10 +15154,11 @@ impl<'a> Lower<'a> {
         // outputs are elements of `prims`.
         let mut stores = Vec::new();
         let primitive = matches!(e.target, Target::PrimitiveParam { .. });
-        let outputs = if primitive {
-            &self.s.prims
-        } else {
-            &self.s.outputs
+        let outputs = match (&self.mesh_emu, primitive) {
+            (Some(m), true) => &m.prim_sigs,
+            (Some(m), false) => &m.vertex_sigs,
+            (None, true) => &self.s.prims,
+            (None, false) => &self.s.outputs,
         };
         let by_kind = |kind: u8| outputs.iter().position(|o| o.kind == kind);
         // 16-bit vertex outputs: the halves each dword carries, as (output
@@ -14866,7 +15261,9 @@ impl<'a> Lower<'a> {
             }
         }
         fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {
-            if primitive {
+            if let Some(m) = l.mesh_emu.as_mut() {
+                if primitive { &mut m.prim_sigs } else { &mut m.vertex_sigs }
+            } else if primitive {
                 &mut l.s.prims
             } else {
                 &mut l.s.outputs
@@ -14877,6 +15274,9 @@ impl<'a> Lower<'a> {
             .any(|s| s.3.is_none() && elements(self, primitive)[s.0].half)
         {
             return Err("a 16-bit output the stage data does not mark");
+        }
+        if self.mesh_emu.is_some() {
+            return self.store_mesh_emu_outputs(guard, primitive, &stores);
         }
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {
@@ -15027,9 +15427,11 @@ impl<'a> Lower<'a> {
                 .iter()
                 .any(|o| o.param & 0x80 == 0 && o.usage != Usage::Other(0) && u32::from(o.row) == r)
         };
-        let free: std::collections::BTreeSet<u32> = self
-            .s
-            .outputs
+        let vertex_sigs = match &self.mesh_emu {
+            Some(m) => &m.vertex_sigs,
+            None => &self.s.outputs,
+        };
+        let free: std::collections::BTreeSet<u32> = vertex_sigs
             .iter()
             .filter(|o| o.kind == 0)
             .filter_map(|o| o.row)
@@ -15222,7 +15624,7 @@ impl<'a> Lower<'a> {
         // stop reading data that is not there yet.)
         let limit = match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            LOOP_LIMIT if self.is_mesh() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
             named => named,
         };
@@ -16057,6 +16459,7 @@ mod int_image_load_tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            emulate_mesh: false,
         })
         .expect("lower")
     }
@@ -16141,6 +16544,7 @@ mod int_image_load_tests {
             outputs: vec![target],
             prims: Vec::new(),
             mesh_stride: 0,
+            emulate_mesh: false,
         });
         super::TEST_HOST_NVIDIA.set(None);
         lowered.expect("lower")
@@ -16427,6 +16831,7 @@ mod int_image_load_tests {
             outputs: vec![target],
             prims: Vec::new(),
             mesh_stride: 0,
+            emulate_mesh: false,
         })
         .expect("lower");
         lowered.dxil

@@ -64,6 +64,8 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// A mesh program lowered to compute ([`Shader::mesh_emu_translated`]).
+    emu: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +114,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                emu: OnceLock::new(),
             })
         })
         .clone()
@@ -317,6 +320,40 @@ impl Shader {
     }
 }
 
+impl Shader {
+    /// A mesh program lowered to a compute program that writes its vertices and primitives to
+    /// a buffer, for hosts without mesh shaders (`larp_shader::emit::translate_mesh_emulated`,
+    /// drawn by `crate::mesh_emu`). None for other stages and for a program that does not
+    /// translate so; said once.
+    pub(crate) fn mesh_emu_translated(&self) -> Option<&Translated> {
+        timed(&self.emu, || {
+            if self.stage != "mesh" {
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (mesh emulation)", "{}", self.hash);
+            let done = translate_as(&self.container, Variant::MeshEmu);
+            drop(zone);
+            match done {
+                Ok(t) if t.host.mesh_emu.is_some() => {
+                    if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+                        let path = std::path::PathBuf::from(dir).join(format!("{}.mesh-emu.dxil", self.hash));
+                        let _ = std::fs::write(path, &t.host.dxil);
+                    }
+                    Some(t)
+                }
+                Ok(_) => {
+                    tracing::warn!(hash = %self.hash, "mesh emulation: the translation has no output layout");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!(hash = %self.hash, error = %e, "mesh emulation: does not translate");
+                    None
+                }
+            }
+        })
+    }
+}
+
 /// The time taken to have a shader's translation (or its quad mask
 /// variant's), in ns since the start: by the thread that made it (with the
 /// cache's read and the console program's parse; a variant's includes its
@@ -390,6 +427,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        emu: OnceLock::new(),
     }))
 }
 
@@ -409,6 +447,19 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+    translate_as(container, if quad_masked { Variant::QuadMasked } else { Variant::Plain })
+}
+
+/// Which translation of a container ([`translate_as`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    Plain,
+    QuadMasked,
+    MeshEmu,
+}
+
+/// [`translate`], or the mesh emulation variant (`Shader::mesh_emu_translated`).
+fn translate_as(container: &[u8], variant: Variant) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -417,10 +468,10 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
+    let host = match variant {
+        Variant::QuadMasked => crate::shader_cache::host_shader_quad_masked(container)?,
+        Variant::MeshEmu => crate::shader_cache::host_shader_mesh_emu(container)?,
+        Variant::Plain => crate::shader_cache::host_shader(container)?,
     };
     Ok(native_half(host, programs))
 }

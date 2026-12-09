@@ -2694,7 +2694,12 @@ fn require_shader_caps(device: &ID3D12Device) {
     } else {
         barycentrics_supported(device)
     };
-    let mesh_shaders = mesh_shaders_supported(device);
+    // Mesh shaders the host emulates (`crate::mesh_emu`) are not missing either; only
+    // `LARP_MESH_EMULATION=0` leaves a GPU without them to be refused.
+    let mesh_shaders = match mesh_shaders_supported(device) {
+        Some(false) if std::env::var("LARP_MESH_EMULATION").as_deref() != Ok("0") => Some(true),
+        other => other,
+    };
     match required_shader_caps(barycentrics, mesh_shaders) {
         RequiredShaderCaps::Supported => {}
         RequiredShaderCaps::Unknown {

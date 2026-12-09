@@ -110,6 +110,7 @@ mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
+mod mesh_emu;
 mod made;
 mod own_bits;
 mod rect;
@@ -123,6 +124,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshMode, MeshOutput, unpack_vertex_shader};
 pub use sampler::StaticSampler;
 pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use lower::{
@@ -131,7 +133,7 @@ pub use lower::{
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, MESH_EMU_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
@@ -296,6 +298,9 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// A mesh program translated by [`translate_mesh_emulated`]: the `cs_6_6` it became
+    /// writes its vertices and primitives in this layout ([`mesh_emu`]).
+    pub mesh_emu: Option<MeshEmu>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -355,6 +360,14 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`], with a mesh program made a `cs_6_6` that writes its vertices and primitives
+/// to a buffer ([`mesh_emu`], [`HostShader::mesh_emu`]) for hosts without mesh shaders; the
+/// host draws them with [`unpack_vertex_shader`]. Programs of other stages translate as by
+/// [`translate`].
+pub fn translate_mesh_emulated(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_emulation(|| translate(container))
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
@@ -396,6 +409,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        mesh_emu: None,
     })
 }
 
@@ -1054,6 +1068,7 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
+        emulate_mesh: native.stage == HwStage::Ms && lower::mesh_emulated(),
     };
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
     let wave_size = l.wave_size;
@@ -1083,6 +1098,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        mesh_emu: l.mesh_emu,
     };
     Ok((shader, wave_size))
 }

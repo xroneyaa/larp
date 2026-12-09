@@ -5238,6 +5238,21 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.mesh_emu.is_some()
+            && !crate::pipeline::is_skipped(self.pipeline as This)
+        {
+            let ran = self.dispatch_mesh_emulated(list, p, x);
+            self.queried(list, ran);
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -5270,6 +5285,190 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Swaps what the title set for graphics with what it set for compute: an emulated mesh
+    /// program runs as compute (`crate::mesh_emu`) on the graphics bindings, which a bind of
+    /// its compute pipeline reads between two swaps.
+    fn swap_sides(&mut self) {
+        std::mem::swap(&mut self.graphics, &mut self.compute);
+        self.table_slots.swap(0, 1);
+    }
+
+    /// The compute step of an emulated mesh dispatch bound: the mesh stage's bindings (the
+    /// title's graphics ones), the output, the chunk's first group `base` and the slot map.
+    fn emulated_compute(
+        &mut self,
+        list: &HostList,
+        e: &crate::pipeline::host::MeshEmuPipe,
+        b: &crate::mesh_emu::Buffers,
+        base: u32,
+    ) -> bool {
+        self.swap_sides();
+        let bound = self.bind(list, &e.cs, true);
+        self.swap_sides();
+        if !bound {
+            return false;
+        }
+        // SAFETY: an open list with the compute pipeline's root signature; our buffers live as
+        // long as the process.
+        unsafe {
+            list.list.SetComputeRootUnorderedAccessView(e.uav_param, b.output_gpu);
+            if let Some(param) = e.base_param {
+                let words = [base, 0, 0, 0];
+                list.list.SetComputeRoot32BitConstants(param, 4, words.as_ptr().cast(), 0);
+            }
+            if let Some(param) = e.map_param {
+                list.list.SetComputeRootShaderResourceView(param, b.slot_map_gpu);
+            }
+        }
+        true
+    }
+
+    /// The draw step of an emulated mesh dispatch bound: the pixel stage's bindings, the
+    /// output for the unpack vertex program, triangles.
+    fn emulated_draw(&mut self, list: &HostList, p: &HostPipeline, e: &crate::pipeline::host::MeshEmuPipe, b: &crate::mesh_emu::Buffers) -> bool {
+        if !self.bind(list, p, false) {
+            return false;
+        }
+        // SAFETY: an open list with the draw's root signature.
+        unsafe {
+            list.list.SetGraphicsRootShaderResourceView(e.draw_srv_param, b.output_gpu);
+            list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        }
+        self.targets_used(list);
+        true
+    }
+
+    /// After an emulated mesh dispatch: the next bind sets its root signature and pipeline
+    /// again, and the title's topology is the list's again.
+    fn emulated_done(&mut self, list: &HostList) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+    }
+
+    /// A mesh dispatch of `x` groups by emulation (`crate::mesh_emu`), in chunks the output
+    /// holds. False if it cannot run.
+    fn dispatch_mesh_emulated(&mut self, list: &HostList, p: &HostPipeline, x: u32) -> bool {
+        let Some(e) = p.mesh_emu.as_deref() else { return false };
+        if x == 0 {
+            return true;
+        }
+        let Some(b) = crate::mesh_emu::buffers() else { return false };
+        let cap = b.group_cap(e.emu.group_bytes());
+        if cap == 0 {
+            once!("mesh emulation: a group's slice is larger than the output buffer, dropped");
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("mesh {x} (emulated)"), false));
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| self.program_text("mesh"));
+        let mut base = 0;
+        let mut ran = true;
+        while base < x {
+            let chunk = (x - base).min(cap);
+            if !self.emulated_compute(list, e, b, base) {
+                ran = false;
+                break;
+            }
+            b.before_compute(list);
+            // SAFETY: an open list with the compute step bound.
+            unsafe { list.list.Dispatch(chunk, 1, 1) };
+            b.before_draw(list);
+            let drew = self.emulated_draw(list, p, e, b);
+            if drew {
+                // SAFETY: an open list with the draw step bound.
+                unsafe { list.list.DrawInstanced(chunk * e.emu.max_primitives * 3, 1, 0, 0) };
+            }
+            b.after_draw(list);
+            if !drew {
+                ran = false;
+                break;
+            }
+            base += chunk;
+        }
+        self.emulated_done(list);
+        ran
+    }
+
+    /// An indirect mesh dispatch by emulation: `max` records `stride` bytes apart in `args` at
+    /// title address `arguments`, the count in `counter` if the title gives one. The prep pass
+    /// turns them into one host dispatch and one draw.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_mesh_emulated(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        (stride, max): (u32, u32),
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        arguments: u64,
+        counter: Option<&(std::sync::Arc<crate::shadow::Shadow>, u64)>,
+        why: &dyn Fn(&str),
+    ) -> bool {
+        let Some(e) = p.mesh_emu.as_deref() else { return false };
+        let Some(b) = crate::mesh_emu::buffers() else {
+            why("no mesh emulation buffers");
+            return false;
+        };
+        let cap = b.group_cap(e.emu.group_bytes());
+        let (Some(dispatch), Some(draw)) = (host_signature(2, 12), host_signature(0, 16)) else {
+            why("no host signature (mesh emulation)");
+            return false;
+        };
+        if cap == 0 {
+            why("mesh emulation: a group's slice is larger than the output buffer");
+            return false;
+        }
+        let len = u64::from(stride) * u64::from(max.max(1));
+        args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+        if let Some((s, at)) = counter {
+            s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
+        }
+        // SAFETY: live host copies.
+        let start = |s: &crate::shadow::Shadow| unsafe { s.buffer.GetGPUVirtualAddress() };
+        let records = (start(args), args.offset(arguments));
+        let count = counter.map(|(s, at)| (start(s), s.offset(*at)));
+        list.keep(&args.buffer);
+        if let Some((s, _)) = counter {
+            list.keep(&s.buffer);
+        }
+        if !b.prepare_indirect(list, records, count, stride, max, e.emu.max_primitives, cap) {
+            why("mesh emulation: records or count not on 4 bytes");
+            return false;
+        }
+        // (the prep bound a compute root and pipeline of its own)
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("indirect mesh max {max} at {arguments:#x} (emulated)"), false));
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| self.program_text("indirect"));
+        let base = if max > 1 { larp_shader::emit::INDIRECT_SLOT_MAP_FLAG } else { 0 };
+        let mut ran = self.emulated_compute(list, e, b, base);
+        if ran {
+            b.before_compute(list);
+            // SAFETY: an open list with the compute step bound; our arguments.
+            unsafe { list.list.ExecuteIndirect(&dispatch, 1, &b.args, 0, None, 0) };
+            b.before_draw(list);
+            ran = self.emulated_draw(list, p, e, b);
+            if ran {
+                // SAFETY: an open list with the draw step bound; our arguments.
+                unsafe { list.list.ExecuteIndirect(&draw, 1, &b.args, crate::mesh_emu::DRAW_ARGS_AT, None, 0) };
+            }
+            b.after_draw(list);
+        } else {
+            why("mesh emulation: the compute step could not be bound");
+        }
+        b.after_indirect(list);
+        self.emulated_done(list);
+        if ran {
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        ran
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -7054,6 +7253,9 @@ impl State {
             },
             None => None,
         };
+        if kind == MESH && p.mesh_emu.is_some() {
+            return self.execute_indirect_mesh_emulated(list, p, (stride, max), &args, arguments, counter.as_ref(), &why);
+        }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()

@@ -313,6 +313,7 @@ mod tests {
                 outputs: Vec::new(),
                 prims: Vec::new(),
                 mesh_stride: 0,
+                emulate_mesh: false,
             })
             .expect("lower");
             let mut dxil = l.dxil;
@@ -336,6 +337,7 @@ mod tests {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                mesh_emu: None,
             }
         }
 

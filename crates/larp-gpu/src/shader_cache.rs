@@ -111,6 +111,14 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// A mesh program lowered to compute for hosts without mesh shaders
+/// (`larp_shader::emit::translate_mesh_emulated`), from the cache when there is one: an entry
+/// of its own, beside the program's translation.
+pub(crate) fn host_shader_mesh_emu(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_emulated(c).map_err(|e| e.to_string());
+    translation(container, "shader-mesh-emu.dxil", translate)
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
@@ -320,6 +328,31 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, u32::from(s.mesh_emu.is_some()));
+    if let Some(m) = &s.mesh_emu {
+        for v in [m.threads, m.max_vertices, m.max_primitives, m.vertex_dwords, m.prim_dwords, u32::from(m.reads_group_id)] {
+            word(&mut out, v);
+        }
+        for outputs in [&m.vertex_outputs, &m.prim_outputs] {
+            word(&mut out, outputs.len() as u32);
+            for o in outputs {
+                word(&mut out, o.name.len() as u32);
+                out.extend(o.name.as_bytes());
+                for v in [
+                    o.index,
+                    u32::from(o.kind),
+                    u32::from(o.comp),
+                    u32::from(o.interp),
+                    o.row.unwrap_or(u32::MAX),
+                    u32::from(o.col),
+                    u32::from(o.cols),
+                    o.dword_offset,
+                ] {
+                    word(&mut out, v);
+                }
+            }
+        }
+    }
     out
 }
 
@@ -405,6 +438,36 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let mesh_emu = if r.word()? != 0 {
+        let [threads, max_vertices, max_primitives, vertex_dwords, prim_dwords, reads] =
+            [r.word()?, r.word()?, r.word()?, r.word()?, r.word()?, r.word()?];
+        let mut lists = [Vec::new(), Vec::new()];
+        for list in &mut lists {
+            let n = r.word()? as usize;
+            for _ in 0..n.min(4096) {
+                let name = String::from_utf8(r.list()?).ok()?;
+                let index = r.word()?;
+                let [kind, comp, interp] = [r.word()?, r.word()?, r.word()?].map(|v| v as u8);
+                let row = Some(r.word()?).filter(|&v| v != u32::MAX);
+                let [col, cols] = [r.word()?, r.word()?].map(|v| v as u8);
+                let dword_offset = r.word()?;
+                list.push(larp_shader::emit::MeshOutput { name, index, kind, comp, interp, row, col, cols, dword_offset });
+            }
+        }
+        let [vertex_outputs, prim_outputs] = lists;
+        Some(larp_shader::emit::MeshEmu {
+            threads,
+            max_vertices,
+            max_primitives,
+            vertex_dwords,
+            prim_dwords,
+            reads_group_id: reads != 0,
+            vertex_outputs,
+            prim_outputs,
+        })
+    } else {
+        None
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -420,6 +483,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        mesh_emu,
     })
 }
 
@@ -497,6 +561,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            mesh_emu: None,
         }
     };
 
