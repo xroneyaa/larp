@@ -680,7 +680,7 @@ fn split_for_mesh(this: This) {
     }
     let (Some(host), Some(pre)) = (list.host.as_ref(), list.earlier.last()) else { return };
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
-    state.replay(host);
+    state.replay_split(&pre.host, host);
     crate::query::take_over(host, open);
     host.hoist_into(&pre.host);
     state.mesh_split_done(host);

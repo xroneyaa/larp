@@ -437,6 +437,13 @@ pub(crate) struct State {
     mesh_run: Option<crate::mesh_emu::Run>,
     /// The open regions run asks its list to be split (`crate::list` `split_for_mesh`).
     mesh_split: bool,
+    /// The host list the bind state (`host_pipeline`, `host_roots`, `host_heaps`, `sent`) is of,
+    /// and the other list's of a hoisted mesh run (`Self::use_list`).
+    cache_list: u64,
+    other_cache: Option<ListCache>,
+    /// The host lists of this list split from each other for hoisted mesh runs since its last
+    /// cut or reset: a copy of an upload block in one serves all (`Self::upload_view`).
+    upload_share: Vec<u64>,
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
@@ -813,10 +820,9 @@ struct UploadBlock {
     /// offset there and the host GPU address. Made at the first bind, and
     /// again after a cut (the part before keeps its own memory).
     copy: Option<(ID3D12Resource, u64, u64)>,
-    /// The host list `copy` is in, and the copy in the list before while a hoisted run
-    /// records into both (`crate::list` `split_for_mesh`).
+    /// The host list `copy` is in. The lists of a split for a hoisted mesh run share it
+    /// ([`State::upload_share`]).
     copy_list: u64,
-    pre: Option<(u64, ID3D12Resource, u64, u64)>,
 }
 
 /// Root views bound inside a list's upload block, and their bytes, since
@@ -2145,6 +2151,16 @@ struct Sent {
     had: [Vec<Had>; 2],
 }
 
+/// The bind state a host list was last given, kept while the other list of a hoisted mesh run
+/// is bound (`State::use_list`).
+struct ListCache {
+    list: u64,
+    pipeline: usize,
+    roots: [usize; 2],
+    heaps: [usize; 2],
+    had: [Vec<Had>; 2],
+}
+
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
@@ -2505,6 +2521,9 @@ impl State {
             host_roots,
             mesh_run,
             mesh_split,
+            cache_list,
+            other_cache,
+            upload_share,
             sent: _,
             host_heaps,
             heap_tables,
@@ -2569,6 +2588,9 @@ impl State {
         *host_roots = [0; 2];
         *mesh_run = None;
         *mesh_split = false;
+        *cache_list = 0;
+        *other_cache = None;
+        upload_share.clear();
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
@@ -2605,7 +2627,7 @@ impl State {
     /// `allocate_upload`).
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
         if len > 0 {
-            self.upload_blocks.push(UploadBlock { start: at, len, copy: None, copy_list: 0, pre: None });
+            self.upload_blocks.push(UploadBlock { start: at, len, copy: None, copy_list: 0 });
         }
     }
 
@@ -2620,29 +2642,18 @@ impl State {
     /// of the block from there on. The bytes are filled when the list is
     /// submitted, once per block and host list.
     fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
+        let (blocks, share) = (&mut self.upload_blocks, &self.upload_share);
+        let block = blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
         let id = list.id();
-        if block.copy.is_some() && block.copy_list != id {
-            // a hoisted run binds into two host lists: each its own copy
-            if block.pre.as_ref().is_none_or(|p| p.0 != id) {
-                let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
-                list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
-                block.pre = Some((id, buffer.to_owned(), offset, gpu));
-            }
-        } else if block.copy.is_none() {
+        // a copy in another host list serves this one when both are of one split
+        let serves = |other: u64| other == id || (share.contains(&other) && share.contains(&id)); // Self::same_list
+        if block.copy.is_none() || !serves(block.copy_list) {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
             block.copy = Some((buffer.to_owned(), offset, gpu));
             block.copy_list = id;
         }
-        let pre = block.pre.as_ref().filter(|p| p.0 == id && block.copy_list != id);
-        let (buffer, offset, gpu) = match pre {
-            Some((_, b, o, g)) => (b, o, g),
-            None => {
-                let (b, o, g) = block.copy.as_ref()?;
-                (b, o, g)
-            }
-        };
+        let (buffer, offset, gpu) = block.copy.as_ref()?;
         let into = address - block.start;
         #[cfg(feature = "diagnostics")]
         {
@@ -3077,12 +3088,74 @@ impl State {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         for block in &mut self.upload_blocks {
-            // the copy made for the part before goes on serving it while a hoisted run
-            // records into it (`crate::list` `split_for_mesh`)
-            block.pre = block.copy.take().map(|(b, o, g)| (block.copy_list, b, o, g));
-            block.copy_list = 0;
+            block.copy = None;
         }
+        self.upload_share.clear();
+        self.other_cache = None;
         self.set_again(list);
+        self.cache_list = list.id();
+    }
+
+    /// As [`Self::replay`], for the split of a hoisted mesh run (`crate::list` `split_for_mesh`):
+    /// `pre`, the host list so far, stays open for the run's dispatches and `list` takes the rest.
+    /// No wait lies between them, so they go to the card in one submission, whose steps fill
+    /// every list's upload memory before any list runs: the copies of upload blocks made in
+    /// either serve both ([`Self::upload_share`]). What `pre` was last given (pipeline, root
+    /// signatures, heaps, root arguments) is kept for its next bind ([`Self::use_list`]).
+    ///
+    /// The part stays: no wait lies between the lists, so the title's memory a table was built
+    /// from cannot change between them, and a table built in either stands in both
+    /// ([`Self::same_list`]).
+    pub(crate) fn replay_split(&mut self, pre: &HostList, list: &HostList) {
+        crate::cardzones::own(list, crate::cardzones::START);
+        if self.upload_share.is_empty() {
+            self.upload_share.push(pre.id());
+        }
+        self.upload_share.push(list.id());
+        self.other_cache = Some(ListCache {
+            list: pre.id(),
+            pipeline: self.host_pipeline,
+            roots: self.host_roots,
+            heaps: self.host_heaps,
+            had: std::mem::take(&mut self.sent.had),
+        });
+        self.set_again(list);
+        self.cache_list = list.id();
+    }
+
+    /// Host lists `a` and `b` are one, or of one split for hoisted mesh runs: they go to the card
+    /// in one submission and land together, so memory one of them holds serves the other.
+    fn same_list(&self, a: u64, b: u64) -> bool {
+        a == b || (self.upload_share.contains(&a) && self.upload_share.contains(&b))
+    }
+
+    /// The next bind is into host list `list`: when it is not the list the bind state is of,
+    /// that state is kept for its list and `list`'s own taken back (the two lists of a hoisted
+    /// mesh run, `crate::list` `split_for_mesh`), or none for a list not seen.
+    fn use_list(&mut self, list: &HostList) {
+        let id = list.id();
+        if self.cache_list == id {
+            return;
+        }
+        let mine = ListCache {
+            list: self.cache_list,
+            pipeline: self.host_pipeline,
+            roots: self.host_roots,
+            heaps: self.host_heaps,
+            had: std::mem::take(&mut self.sent.had),
+        };
+        match self.other_cache.take() {
+            Some(c) if c.list == id => {
+                (self.host_pipeline, self.host_roots, self.host_heaps, self.sent.had) = (c.pipeline, c.roots, c.heaps, c.had);
+            }
+            _ => {
+                self.host_pipeline = 0;
+                self.host_roots = [0; 2];
+                self.host_heaps = [0; 2];
+            }
+        }
+        self.other_cache = Some(mine);
+        self.cache_list = id;
     }
 
     /// Something not of ours recorded into `list` and left it in a state of
@@ -5401,14 +5474,6 @@ impl State {
         }
     }
 
-    /// The next bind sets heaps, root signatures and pipeline again: it binds into another
-    /// host list than the last.
-    fn other_list(&mut self) {
-        self.host_pipeline = 0;
-        self.host_roots = [0; 2];
-        self.host_heaps = [0; 2];
-    }
-
     /// After an emulated mesh dispatch: the next bind sets its root signature and pipeline
     /// again, and the title's topology is the list's again.
     fn emulated_done(&mut self, list: &HostList) {
@@ -5554,12 +5619,12 @@ impl State {
             if regions && let Some(pre) = list.mesh_pre() {
                 // hoisted: the dispatch into the list before, the draw here behind the one wait
                 // at this list's start (`Self::mesh_split_done`)
-                self.other_list();
+                self.use_list(pre);
                 let mut ran = self.emulated_compute(pre, e, b, 0, slot + 1);
                 if ran {
                     // SAFETY: an open list with the compute step bound; our arguments.
                     unsafe { pre.list.ExecuteIndirect(&dispatch, 1, &b.args, at, None, 0) };
-                    self.other_list();
+                    self.use_list(list);
                     ran = self.emulated_draw(list, p, e, b, slot + 1);
                     if ran {
                         let draw_at = at + crate::mesh_emu::DRAW_ARGS_AT;
@@ -6076,7 +6141,7 @@ impl State {
         };
         let stands = built.made
             && built.part == self.part
-            && built.list == list.id()
+            && self.same_list(built.list, list.id())
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
@@ -6099,7 +6164,7 @@ impl State {
                 && layout != 0
                 && built.layout == layout
                 && built.part == self.part
-                && built.list == list.id()
+                && self.same_list(built.list, list.id())
                 && built.live == self.live.serial()
                 && built.heap == heap_key
                 && built.counts.moved == now.moved;
