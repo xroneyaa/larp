@@ -4505,6 +4505,9 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        if p.no_rt_skip {
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -4522,6 +4525,15 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        if p.no_rt_barrier {
+            // SAFETY: an open list; a global UAV barrier.
+            unsafe {
+                list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }])
+            };
+        }
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -4540,6 +4552,15 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
+        }
+        if p.no_rt_barrier {
+            // SAFETY: an open list; a global UAV barrier.
+            unsafe {
+                list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }])
+            };
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -7473,6 +7494,9 @@ impl State {
             ));
             return false;
         }
+        if p.no_rt_skip {
+            return true;
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -7602,6 +7626,12 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
+            if p.no_rt_barrier {
+                list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
+            }
             if let Some(((param, dword), signature)) = &parts {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
@@ -7619,6 +7649,12 @@ impl State {
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
+            }
+            if p.no_rt_barrier {
+                list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
             }
         };
         #[cfg(feature = "diagnostics")]

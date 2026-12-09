@@ -596,6 +596,13 @@ pub(crate) struct HostPipeline {
     /// A mesh pipeline drawn by emulation (`crate::mesh_emu`): `pso` and `root` are the
     /// unpack draw's, `stages` its pixel stage alone.
     pub(crate) mesh_emu: Option<Box<MeshEmuPipe>>,
+    /// Skipped at dispatch/execute-indirect when the host lacks DXR tier 1.1 inline ray queries
+    /// (`skip_without_inline_rt`): avoids all-miss primary light-probe sky bleed and dead RT
+    /// compute passes.
+    pub(crate) no_rt_skip: bool,
+    /// A global UAV barrier is recorded before and after its dispatches when the host lacks
+    /// inline ray queries (`barrier_without_inline_rt`).
+    pub(crate) no_rt_barrier: bool,
 }
 
 /// The compute half of an emulated mesh pipeline and where the emulation's own bindings go
@@ -639,6 +646,56 @@ fn root_descriptor(kind: D3D12_ROOT_PARAMETER_TYPE, register: u32, visibility: D
         },
         ShaderVisibility: visibility,
     }
+}
+
+/// Compute shaders that get a global UAV barrier before and after each dispatch when the host
+/// lacks inline ray queries.
+///
+/// `tiled_lighting:CS_MaterialTilesInitial` builds the material tile lists the following lighting
+/// passes read. On non-DXR-1.1 hosts (A/B tested live on a GTX 1660 SUPER), without the barrier
+/// its output is read before completion and tiles flicker black at geometry edges; with it the
+/// flicker is gone.
+fn barrier_without_inline_rt(hash: &str, inline_rt: bool) -> bool {
+    !inline_rt && hash == "bad01f53f53248e5"
+}
+
+/// Compute shaders whose work should be skipped when the host lacks inline ray queries
+/// (`!larp_shader::emit::host_inline_rt()`).
+///
+/// Without DXR tier 1.1, every inline ray query misses:
+/// - Skipping `CS_Primary_RegisterAllocationRequests` / `CS_Primary_UpdateVirtualTable` leaves
+///   the per-frame-reset primary probe table empty so indoor floors and glass are not flooded
+///   with unoccluded sky radiance.
+/// - Skipping the remaining dead all-miss RT passes (irradiance cache and RT distant shadow
+///   traces) avoids wasted GPU work while keeping `GatherAlphaVBuffer_WithFar`, `RaytraceVBuffer`,
+///   and `ScreenProbes_TraceRays` active so water, glass, and outdoor shadows stay artifact-free.
+fn skip_without_inline_rt(hash: &str, inline_rt: bool) -> bool {
+    !inline_rt
+        && matches!(
+            hash,
+            // indirect_light_probes:CS_Primary_RegisterAllocationRequests_98f31ccb_Wrapped
+            "14264103296aa43a"
+                // indirect_light_probes:CS_Primary_UpdateVirtualTable_aa3c5065_Wrapped
+                | "715da27a0501263f"
+                // indirect_light_probes:CS_IrradianceCache_RegisterAllocationRequests_9e4846f6_Wrapped
+                | "e07a678d3f79d4cd"
+                // indirect_light_probes:CS_IrradianceCache_UpdateVirtualTable_f1ac830c_Wrapped
+                | "5ff1c28eb25904c0"
+                // indirect_light_probes:CS_IrradianceCache_GatherVBuffer_WithFar_cc76bb5a_Wrapped
+                | "b58eb3ca6ee46427"
+                // indirect_light_probes:CS_IrradianceCache_ShadowTrace_WithFar_ad5ad774_Wrapped
+                | "f607780aa8e502d0"
+                // indirect_light_probes:CS_IrradianceCache_Shade_823aad37_Wrapped
+                | "a53a7977fe762268"
+                // CS_RTDistantShadowTrace32_Tiled_d6296256_Wrapped
+                | "a1b20bc47e3c9597"
+                // CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled
+                | "17829ac71aab4e8d"
+                // CS_RTDistantShadowTraceLeakPlug32_Tiled_d6296256_Wrapped
+                | "e8c962358d862e3f"
+                // CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
+                | "afeea48bbb9913ad"
+        )
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -794,7 +851,7 @@ impl HostPipeline {
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
         let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
-        if compute.is_some() {
+        if let Some(cs) = compute {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -824,6 +881,21 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let inline_rt = larp_shader::emit::host_inline_rt();
+            let no_rt_skip = skip_without_inline_rt(&cs.hash, inline_rt);
+            let no_rt_barrier = barrier_without_inline_rt(&cs.hash, inline_rt);
+            if no_rt_skip {
+                tracing::info!(
+                    shader = %cs.hash,
+                    "no-rt: skipping all-miss ray-tracing compute pass on host without inline ray queries"
+                );
+            }
+            if no_rt_barrier {
+                tracing::info!(
+                    shader = %cs.hash,
+                    "no-rt: adding global UAV barrier around MaterialTilesInitial on host without inline ray queries"
+                );
+            }
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -840,6 +912,8 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 mesh_emu: None,
+                no_rt_skip,
+                no_rt_barrier,
             });
         }
         let Some(g) = g else {
@@ -898,6 +972,8 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 mesh_emu: None,
+                no_rt_skip: false,
+                no_rt_barrier: false,
             });
         }
 
@@ -1053,6 +1129,8 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             mesh_emu: None,
+            no_rt_skip: false,
+            no_rt_barrier: false,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1321,6 +1399,8 @@ impl HostPipeline {
             quad_stage: false,
             card_name: std::sync::OnceLock::new(),
             mesh_emu: None,
+            no_rt_skip: false,
+            no_rt_barrier: false,
         };
 
         // The draw: the unpack vertex program and the title's pixel program.
@@ -1425,6 +1505,8 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: false,
             card_name: std::sync::OnceLock::new(),
+            no_rt_skip: false,
+            no_rt_barrier: false,
             mesh_emu: Some(Box::new(MeshEmuPipe {
                 cs,
                 emu,

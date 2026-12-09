@@ -2,7 +2,9 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
 
-use super::{Fallback, GraphicsState, with_rect_fallback};
+use super::{
+    Fallback, GraphicsState, barrier_without_inline_rt, skip_without_inline_rt, with_rect_fallback,
+};
 
 /// A state with one input element per record: `[semantic_index, format,
 /// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.
@@ -137,4 +139,33 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
     assert_eq!(retries, 0);
     let (made, ..) = run(false, &[Outcome::PassedOver]);
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
+}
+
+#[test]
+fn primary_probe_and_dead_rt_passes_are_skipped_only_without_inline_rt() {
+    for hash in [
+        "14264103296aa43a",
+        "715da27a0501263f",
+        "e07a678d3f79d4cd",
+        "5ff1c28eb25904c0",
+        "b58eb3ca6ee46427",
+        "f607780aa8e502d0",
+        "a53a7977fe762268",
+        "a1b20bc47e3c9597",
+        "17829ac71aab4e8d",
+        "e8c962358d862e3f",
+        "afeea48bbb9913ad",
+    ] {
+        assert!(!skip_without_inline_rt(hash, true), "inline RT host keeps {hash}");
+        assert!(skip_without_inline_rt(hash, false), "no-RT host skips {hash}");
+    }
+    assert!(!skip_without_inline_rt("0000000000000000", false));
+    assert!(!skip_without_inline_rt("0000000000000000", true));
+}
+
+#[test]
+fn material_tiles_barrier_is_added_only_without_inline_rt() {
+    assert!(barrier_without_inline_rt("bad01f53f53248e5", false));
+    assert!(!barrier_without_inline_rt("bad01f53f53248e5", true));
+    assert!(!barrier_without_inline_rt("0000000000000000", false));
 }
