@@ -15,7 +15,12 @@
 //! `larp_shader::emit::INDIRECT_SLOT_MAP_FLAG`.
 //!
 //! A run of single-record indirect dispatches with no count on one list shares one prep
-//! ([`RUN`], [`Run`]): each takes a slot of the arguments.
+//! ([`RUN`], [`Run`]): each takes a slot of the arguments. With regions ([`REGIONS`],
+//! `LARP_MESH_REGIONS`) the prep also gives each its own part of the
+//! output, end to end, so a dispatch's compute step does not wait for the draw before it: in a
+//! run the output is only moved to readable before each draw (the compute step of the next
+//! writes its own part while the draws before still read theirs), and back to common at the
+//! run's end.
 //!
 //! Each step moves the buffers between the common state and the one it needs, so lists
 //! recorded apart and submitted together find them as they expect.
@@ -40,9 +45,12 @@ pub(crate) const SLOT_BYTES: u64 = 32;
 const ARGS_BYTES: u64 = RUN_SLOTS as u64 * SLOT_BYTES;
 /// A run's table: the entries' count at word 0, then from word 4 an entry of four words a
 /// dispatch: its record's word in the records buffer, its program's most primitives, its
-/// group cap, unused.
+/// group cap, its program's bytes a group.
 const RUN_TABLE_BYTES: u64 = 16 + RUN_SLOTS as u64 * 16;
 pub(crate) const DRAW_ARGS_AT: u64 = 16;
+/// The region table at the end of the output ([`REGIONS`]): word `1 + i` the first group of a
+/// run's entry `i`. No dispatch writes there ([`Buffers::group_cap`]).
+const REGION_TABLE_BYTES: u64 = 2048;
 
 /// Structured word buffers: `D3DCompile` may be vkd3d-shader's, which lacks the
 /// byte-address methods and embedded root signatures (`crate::indirect`).
@@ -129,6 +137,80 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// [`RUN`] with regions: one group of [`RUN_SLOTS`] threads, a thread an entry. Each entry's
+/// part takes its groups' bytes and one group more (so its start, rounded up to a whole group of
+/// its own program, stays inside it), summed over the entries before it in the group's memory;
+/// its first group goes to the region table, which the compute step and the unpack vertex
+/// program both read (`SV_VertexID` does not count a draw's first vertex on the host). An entry
+/// past the output's end is cut to the groups that fit. Entries' word 3: their program's bytes
+/// a group.
+const REGIONS: &str = r#"
+cbuffer Info : register(b0) {
+    uint usable;
+    uint table_word;
+    uint pad2;
+    uint pad3;
+    uint pad4;
+    uint pad5;
+    uint pad6;
+    uint pad7;
+};
+StructuredBuffer<uint> args : register(t0);
+StructuredBuffer<uint> table : register(t1);
+RWStructuredBuffer<uint> out_args : register(u0);
+RWStructuredBuffer<uint> output : register(u1);
+groupshared uint sums[256];
+[numthreads(256, 1, 1)]
+void main(uint i : SV_GroupIndex) {
+    uint n = table[0];
+    bool live = i < n;
+    uint total = 0;
+    uint max_primitives = 0;
+    uint gb = 4;
+    uint size = 0;
+    if (live) {
+        uint e = 4 + i * 4;
+        uint at = table[e];
+        max_primitives = table[e + 1];
+        uint cap = min(table[e + 2], 65535u);
+        gb = max(table[e + 3], 4u);
+        // 1D console dispatches (bymsec/victory-rx580 1dda3e0): y or z of 0 counts as 1.
+        uint g = args[at] * max(args[at + 1], 1u) * max(args[at + 2], 1u);
+        total = min(g, cap);
+        size = min(total * gb + gb, 0x40000000u);
+    }
+    sums[i] = size;
+    AllMemoryBarrierWithGroupSync();
+    for (uint d = 1; d < 256; d <<= 1) {
+        uint v = i >= d ? sums[i - d] : 0;
+        GroupMemoryBarrierWithGroupSync();
+        sums[i] = min(sums[i] + v, 0x40000000u);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (!live) {
+        return;
+    }
+    uint before = sums[i] - size;
+    uint first = (before + gb - 1) / gb;
+    uint start = first * gb;
+    uint fit = start < usable ? (usable - start) / gb : 0;
+    if (sums[i] >= 0x40000000u) {
+        fit = 0;
+    }
+    total = min(total, fit);
+    output[table_word + 1 + i] = first;
+    uint o = i * 8;
+    out_args[o] = total;
+    out_args[o + 1] = 1;
+    out_args[o + 2] = 1;
+    out_args[o + 3] = 0;
+    out_args[o + 4] = total * max_primitives * 3;
+    out_args[o + 5] = 1;
+    out_args[o + 6] = 0;
+    out_args[o + 7] = 0;
+}
+"#;
+
 /// A run of single-record indirect mesh dispatches with no count on one host list, their
 /// records in one buffer: one prep pass ([`RUN`]) at the first makes every one's arguments, the
 /// list's recording adding each to the pass's table as it comes. A run holds while nothing that
@@ -141,6 +223,8 @@ pub(crate) struct Run {
     /// The table's CPU address: upload memory the list holds until its reset.
     table: usize,
     count: u32,
+    /// Its dispatches have their own parts of the output ([`REGIONS`]).
+    regions: bool,
 }
 
 impl Run {
@@ -149,8 +233,15 @@ impl Run {
         self.key == key && self.count < RUN_SLOTS
     }
 
-    /// One more dispatch, its record at word `record` of the records' buffer: its slot.
-    pub(crate) fn add(&mut self, record: u32, max_primitives: u32, cap: u32) -> u32 {
+    /// Whether its dispatches have their own parts of the output: each names its entry of the
+    /// region table (its slot + 1) in `b0`, and writes without waiting for the draw before.
+    pub(crate) fn regions(&self) -> bool {
+        self.regions
+    }
+
+    /// One more dispatch, its record at word `record` of the records' buffer, its program's
+    /// groups `group_bytes` each: its slot.
+    pub(crate) fn add(&mut self, record: u32, max_primitives: u32, cap: u32, group_bytes: u32) -> u32 {
         let slot = self.count;
         let table = self.table as *mut u32;
         // SAFETY: the list's upload memory of RUN_TABLE_BYTES, held until its reset, which
@@ -160,7 +251,7 @@ impl Run {
             entry.write(record);
             entry.add(1).write(max_primitives);
             entry.add(2).write(cap);
-            entry.add(3).write(0);
+            entry.add(3).write(group_bytes);
             table.write(slot + 1);
         }
         self.count += 1;
@@ -170,23 +261,26 @@ impl Run {
 
 /// The end of a run on `list` (`crate::host::HostList::end_mesh_runs`): the arguments, left in
 /// the indirect argument state by its prep ([`Buffers::start_run`]), back in the common state.
+/// With regions the output too, left readable by the run's draws (its compute steps wrote it in
+/// that state, each its own part).
 pub(crate) fn release_args(list: &HostList) {
-    if let Some(b) = buffers() {
-        // SAFETY: an open list; our buffer.
-        unsafe {
-            list.list.ResourceBarrier(&[transition(
-                &b.args,
-                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                D3D12_RESOURCE_STATE_COMMON,
-            )])
-        };
+    let Some(b) = buffers() else { return };
+    let args = transition(&b.args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+    let l = &list.list;
+    // SAFETY: an open list; our buffers, which live as long as the process.
+    unsafe {
+        if b.regions() {
+            let readable = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            l.ResourceBarrier(&[args, transition(&b.output, readable, D3D12_RESOURCE_STATE_COMMON)]);
+        } else {
+            l.ResourceBarrier(&[args]);
+        }
     }
 }
 
 pub(crate) struct Buffers {
     pub(crate) output: ID3D12Resource,
     pub(crate) output_gpu: u64,
-    output_bytes: u64,
     pub(crate) slot_map: ID3D12Resource,
     pub(crate) slot_map_gpu: u64,
     pub(crate) args: ID3D12Resource,
@@ -194,6 +288,10 @@ pub(crate) struct Buffers {
     prep_root: ID3D12RootSignature,
     prep_pso: ID3D12PipelineState,
     run_pso: ID3D12PipelineState,
+    /// [`REGIONS`]'s, None if it did not compile (no regions then).
+    region_pso: Option<ID3D12PipelineState>,
+    /// The region table's byte offset in the output: where dispatches' parts end.
+    table_at: u64,
 }
 
 // SAFETY: D3D12 resources, root signatures and pipelines are free-threaded.
@@ -232,6 +330,10 @@ fn make() -> Option<Buffers> {
     let (_, run_pso) = prep(&h.device, RUN, Some(&prep_root))
         .inspect_err(|e| tracing::warn!(error = %e, "mesh emulation: no run prep pipeline"))
         .ok()?;
+    let region_pso = prep(&h.device, REGIONS, Some(&prep_root))
+        .inspect_err(|e| tracing::warn!(error = %e, "mesh emulation: no region prep pipeline, runs wait for each draw"))
+        .ok()
+        .map(|(_, pso)| pso);
     crate::host::name(&output, || format!("mesh emulation output {output_bytes:#x}"));
     crate::host::name(&slot_map, || "mesh emulation slot map".into());
     crate::host::name(&args, || "mesh emulation arguments".into());
@@ -239,7 +341,19 @@ fn make() -> Option<Buffers> {
     let (output_gpu, slot_map_gpu, args_gpu) =
         unsafe { (output.GetGPUVirtualAddress(), slot_map.GetGPUVirtualAddress(), args.GetGPUVirtualAddress()) };
     tracing::info!(output_mb = output_bytes >> 20, "mesh emulation: buffers made");
-    Some(Buffers { output, output_gpu, output_bytes, slot_map, slot_map_gpu, args, args_gpu, prep_root, prep_pso, run_pso })
+    Some(Buffers {
+        output,
+        output_gpu,
+        slot_map,
+        slot_map_gpu,
+        args,
+        args_gpu,
+        prep_root,
+        prep_pso,
+        run_pso,
+        region_pso,
+        table_at: output_bytes - REGION_TABLE_BYTES,
+    })
 }
 
 /// A prep pass's pipeline from `source`, on `root` if given, else on a root signature made for
@@ -303,9 +417,19 @@ fn prep(
 }
 
 impl Buffers {
-    /// The groups whose slices fit in the output at once.
+    /// The groups whose slices fit in the output at once (before the region table).
     pub(crate) fn group_cap(&self, group_bytes: u32) -> u32 {
-        (self.output_bytes / u64::from(group_bytes.max(4))).min(65_535) as u32
+        (self.table_at / u64::from(group_bytes.max(4))).min(65_535) as u32
+    }
+
+    /// Whether runs give their dispatches parts of the output of their own ([`REGIONS`]).
+    pub(crate) fn regions(&self) -> bool {
+        self.region_pso.is_some() && crate::perf_flags::mesh_regions()
+    }
+
+    /// The region table's byte offset in the output, for `b0`'s word 2.
+    pub(crate) fn table_at(&self) -> u32 {
+        self.table_at as u32
     }
 
     /// Before the compute step: the output out of the common state.
@@ -394,25 +518,59 @@ impl Buffers {
         let (table_gpu, table) = list.scratch(RUN_TABLE_BYTES)?;
         // SAFETY: the list's upload memory, RUN_TABLE_BYTES of it.
         unsafe { table.cast::<u32>().write(0) };
+        let regions = self.regions().then(|| self.region_pso.as_ref()).flatten();
         let l = &list.list;
-        let constants = [0u32; 8];
+        let constants = [self.table_at as u32, (self.table_at / 4) as u32, 0, 0, 0, 0, 0, 0];
+        let to_uav = |r: &ID3D12Resource| transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         // SAFETY: an open list; the records' buffer is kept by the caller's list, ours live as
         // long as the process, the table as long as the list.
         unsafe {
-            l.ResourceBarrier(&[transition(&self.args, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-            l.SetComputeRootSignature(&self.prep_root);
-            l.SetPipelineState(&self.run_pso);
-            l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
-            l.SetComputeRootShaderResourceView(1, key.2);
-            l.SetComputeRootShaderResourceView(2, table_gpu);
-            l.SetComputeRootUnorderedAccessView(3, self.args_gpu);
-            l.SetComputeRootUnorderedAccessView(4, self.slot_map_gpu);
-            l.Dispatch(RUN_SLOTS / 64, 1, 1);
-            l.ResourceBarrier(&[transition(&self.args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+            match regions {
+                Some(pso) => {
+                    // the output writable for the run's compute steps, after whatever read it before
+                    l.ResourceBarrier(&[to_uav(&self.args), to_uav(&self.output)]);
+                    l.SetComputeRootSignature(&self.prep_root);
+                    l.SetPipelineState(pso);
+                    l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                    l.SetComputeRootShaderResourceView(1, key.2);
+                    l.SetComputeRootShaderResourceView(2, table_gpu);
+                    l.SetComputeRootUnorderedAccessView(3, self.args_gpu);
+                    l.SetComputeRootUnorderedAccessView(4, self.output_gpu);
+                    l.Dispatch(1, 1, 1);
+                    // the region table written before the compute steps read it
+                    let written = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                pResource: std::mem::transmute_copy(&self.output),
+                            }),
+                        },
+                        ..Default::default()
+                    };
+                    l.ResourceBarrier(&[
+                        transition(&self.args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                        written,
+                    ]);
+                    list.keep(&self.output);
+                    list.keep(&self.slot_map);
+                }
+                None => {
+                    l.ResourceBarrier(&[to_uav(&self.args)]);
+                    l.SetComputeRootSignature(&self.prep_root);
+                    l.SetPipelineState(&self.run_pso);
+                    l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                    l.SetComputeRootShaderResourceView(1, key.2);
+                    l.SetComputeRootShaderResourceView(2, table_gpu);
+                    l.SetComputeRootUnorderedAccessView(3, self.args_gpu);
+                    l.SetComputeRootUnorderedAccessView(4, self.slot_map_gpu);
+                    l.Dispatch(RUN_SLOTS / 64, 1, 1);
+                    l.ResourceBarrier(&[transition(&self.args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+                }
+            }
         }
         list.keep(&self.args);
         list.hold_mesh_args();
-        Some(Run { key, table: table as usize, count: 0 })
+        Some(Run { key, table: table as usize, count: 0, regions: regions.is_some() })
     }
 
     /// After an indirect draw: the arguments and slot map back in the common state.

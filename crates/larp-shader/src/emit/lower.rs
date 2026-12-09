@@ -6865,7 +6865,9 @@ impl<'a> Lower<'a> {
         let local_group = self.s.op(e, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
         let flat = self.mesh_thread();
         let group_stride = self.s.m.i32(group_bytes);
-        let group_base = self.s.m.bin(e, Bin::Mul, local_group, group_stride);
+        let region = self.mesh_emu_region(uav);
+        let slice = self.s.m.bin(e, Bin::Add, local_group, region);
+        let group_base = self.s.m.bin(e, Bin::Mul, slice, group_stride);
         let flat_lt_verts = (threads > max_vertices).then(|| {
             let mv = self.s.m.i32(max_vertices);
             self.s.m.cmp(e, pred::IULT, flat, mv)
@@ -6939,6 +6941,32 @@ impl<'a> Lower<'a> {
             (Some(x), None) | (None, Some(x)) => Some(x),
             (None, None) => None,
         }
+    }
+
+    /// Emulated mesh: the first slice of the output the dispatch writes, in groups: a dispatch
+    /// of a run (`larp_gpu::mesh_emu::Run`) has its own part of the output, so it need not wait
+    /// for the draw before it. `b0`'s word 1 is the dispatch's entry in the run's region table,
+    /// 0 for none (the slices start at 0); word 2 the table's byte offset in the output (`uav`),
+    /// where the run's prep wrote each entry's first group.
+    fn mesh_emu_region(&mut self, uav: V) -> V {
+        let e = self.s.entry;
+        let cbv = self.s.emu_cbv_handle();
+        let i32t = self.s.t.i32;
+        let k0 = self.s.m.i32(0);
+        let row = self.s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[cbv, k0]);
+        let entry = self.s.m.extract(e, row, 1);
+        let table = self.s.m.extract(e, row, 2);
+        let k2 = self.s.m.i32(2);
+        let off = self.s.m.bin(e, Bin::Shl, entry, k2);
+        let at = self.s.m.bin(e, Bin::Add, table, off);
+        let undef = self.s.m.undef(i32t);
+        let mask1 = self.s.m.i8(1);
+        let align4 = self.s.m.i32(4);
+        let r = self.s.op(e, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[uav, at, undef, mask1, align4]);
+        let f = self.s.m.extract(e, r, 0);
+        let first = self.s.m.cast(e, Cast::Bitcast, f, i32t);
+        let named = self.s.m.cmp(e, pred::NE, entry, k0);
+        self.s.m.select(e, named, first, k0)
     }
 
     /// Emulated mesh: the console's group id (times [`Parts::mesh_stride`]). The host

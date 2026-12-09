@@ -611,6 +611,9 @@ pub(crate) struct MeshEmuPipe {
     pub(crate) map_param: Option<u32>,
     /// The unpack draw's root parameter of the output, read as `t0`.
     pub(crate) draw_srv_param: u32,
+    /// The unpack draw's group constants (`b0`), whose words 1 and 2 place a run's dispatch in
+    /// the output (`crate::mesh_emu` regions).
+    pub(crate) draw_base_param: u32,
 }
 
 /// Whether mesh pipelines are drawn by emulation (`crate::mesh_emu`): on hosts without mesh
@@ -1250,21 +1253,22 @@ impl HostPipeline {
         let stage = stage_bindings(ms, ms_t, D3D12_SHADER_VISIBILITY_ALL, false, &mut params, &mut ranges, &mut samplers)?;
         let uav_param = params.len() as u32;
         params.push(root_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, D3D12_SHADER_VISIBILITY_ALL));
-        let (base_param, map_param) = if emu.reads_group_id {
-            let base = params.len() as u32;
-            params.push(D3D12_ROOT_PARAMETER1 {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: MESH_EMU_SPACE, Num32BitValues: 4 },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            });
+        // b0 always (its words 1 and 2 place a run's dispatch in the output, `crate::mesh_emu`
+        // regions); the slot map for programs that read their group id.
+        let base = params.len() as u32;
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: MESH_EMU_SPACE, Num32BitValues: 4 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+        let base_param = Some(base);
+        let map_param = emu.reads_group_id.then(|| {
             let map = params.len() as u32;
             params.push(root_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, D3D12_SHADER_VISIBILITY_ALL));
-            (Some(base), Some(map))
-        } else {
-            (None, None)
-        };
+            map
+        });
         let (cs_root, mut cs_blob) = match root_signature(&host.device, &params, &samplers, true) {
             Ok(r) => r,
             Err(e) => {
@@ -1340,6 +1344,16 @@ impl HostPipeline {
         }
         let draw_srv_param = params.len() as u32;
         params.push(root_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, D3D12_SHADER_VISIBILITY_VERTEX));
+        // the unpack program's b0: words 1 and 2 place a run's dispatch in the output
+        // (`crate::mesh_emu` regions)
+        let draw_base_param = params.len() as u32;
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: MESH_EMU_SPACE, Num32BitValues: 4 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+        });
         let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, false) {
             Ok(r) => r,
             Err(e) => {
@@ -1411,7 +1425,15 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: false,
             card_name: std::sync::OnceLock::new(),
-            mesh_emu: Some(Box::new(MeshEmuPipe { cs, emu, uav_param, base_param, map_param, draw_srv_param })),
+            mesh_emu: Some(Box::new(MeshEmuPipe {
+                cs,
+                emu,
+                uav_param,
+                base_param,
+                map_param,
+                draw_srv_param,
+                draw_base_param,
+            })),
         })
     }
 }

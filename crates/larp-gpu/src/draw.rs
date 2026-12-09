@@ -5301,13 +5301,16 @@ impl State {
     }
 
     /// The compute step of an emulated mesh dispatch bound: the mesh stage's bindings (the
-    /// title's graphics ones), the output, the chunk's first group `base` and the slot map.
+    /// title's graphics ones), the output, the chunk's first group `base`, the dispatch's
+    /// entry of a run's region table (`region`, 0 for none: `crate::mesh_emu` regions) and
+    /// the slot map.
     fn emulated_compute(
         &mut self,
         list: &HostList,
         e: &crate::pipeline::host::MeshEmuPipe,
         b: &crate::mesh_emu::Buffers,
         base: u32,
+        region: u32,
     ) -> bool {
         self.swap_sides();
         let bound = self.bind(list, &e.cs, true);
@@ -5320,7 +5323,7 @@ impl State {
         unsafe {
             list.list.SetComputeRootUnorderedAccessView(e.uav_param, b.output_gpu);
             if let Some(param) = e.base_param {
-                let words = [base, 0, 0, 0];
+                let words = [base, region, b.table_at(), 0];
                 list.list.SetComputeRoot32BitConstants(param, 4, words.as_ptr().cast(), 0);
             }
             if let Some(param) = e.map_param {
@@ -5331,14 +5334,25 @@ impl State {
     }
 
     /// The draw step of an emulated mesh dispatch bound: the pixel stage's bindings, the
-    /// output for the unpack vertex program, triangles.
-    fn emulated_draw(&mut self, list: &HostList, p: &HostPipeline, e: &crate::pipeline::host::MeshEmuPipe, b: &crate::mesh_emu::Buffers) -> bool {
+    /// output for the unpack vertex program and its region entry (as
+    /// [`Self::emulated_compute`]'s), triangles.
+    fn emulated_draw(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        e: &crate::pipeline::host::MeshEmuPipe,
+        b: &crate::mesh_emu::Buffers,
+        region: u32,
+    ) -> bool {
         if !self.bind(list, p, false) {
             return false;
         }
         // SAFETY: an open list with the draw's root signature.
         unsafe {
             list.list.SetGraphicsRootShaderResourceView(e.draw_srv_param, b.output_gpu);
+            // the unpack program's b0: a run's region entry and the table's offset
+            let words = [0, region, b.table_at(), 0];
+            list.list.SetGraphicsRoot32BitConstants(e.draw_base_param, 4, words.as_ptr().cast(), 0);
             list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         }
         self.targets_used(list);
@@ -5376,7 +5390,7 @@ impl State {
         let mut ran = true;
         while base < x {
             let chunk = (x - base).min(cap);
-            if !self.emulated_compute(list, e, b, base) {
+            if !self.emulated_compute(list, e, b, base, 0) {
                 ran = false;
                 break;
             }
@@ -5384,7 +5398,7 @@ impl State {
             // SAFETY: an open list with the compute step bound.
             unsafe { list.list.Dispatch(chunk, 1, 1) };
             b.before_draw(list);
-            let drew = self.emulated_draw(list, p, e, b);
+            let drew = self.emulated_draw(list, p, e, b, 0);
             if drew {
                 // SAFETY: an open list with the draw step bound.
                 unsafe { list.list.DrawInstanced(chunk * e.emu.max_primitives * 3, 1, 0, 0) };
@@ -5412,6 +5426,7 @@ impl State {
         (records, at): (u64, u64),
         max_primitives: u32,
         cap: u32,
+        group_bytes: u32,
     ) -> Option<u32> {
         if at % 4 != 0 {
             return None;
@@ -5427,7 +5442,7 @@ impl State {
             self.host_roots[1] = 0;
             self.mesh_run = Some(run);
         }
-        self.mesh_run.as_mut().map(|r| r.add((at / 4) as u32, max_primitives, cap))
+        self.mesh_run.as_mut().map(|r| r.add((at / 4) as u32, max_primitives, cap, group_bytes))
     }
 
     /// An indirect mesh dispatch by emulation: `max` records `stride` bytes apart in `args` at
@@ -5472,26 +5487,34 @@ impl State {
             list.keep(&s.buffer);
         }
         if max == 1 && count.is_none() && crate::perf_flags::mesh_runs()
-            && let Some(slot) = self.mesh_run_slot(list, b, records, e.emu.max_primitives, cap)
+            && let Some(slot) = self.mesh_run_slot(list, b, records, e.emu.max_primitives, cap, e.emu.group_bytes())
         {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indirect mesh max 1 at {arguments:#x} (emulated) run slot {slot}"), false));
             #[cfg(not(feature = "diagnostics"))]
             list.note_program(|| self.program_text("indirect"));
             let at = u64::from(slot) * crate::mesh_emu::SLOT_BYTES;
-            let mut ran = self.emulated_compute(list, e, b, 0);
+            // with regions the run's prep left the output writable and this dispatch writes a
+            // part of its own: no wait for the draw before; the output is common again at the
+            // run's end (`crate::mesh_emu::release_args`)
+            let regions = self.mesh_run.as_ref().is_some_and(crate::mesh_emu::Run::regions);
+            let mut ran = self.emulated_compute(list, e, b, 0, if regions { slot + 1 } else { 0 });
             if ran {
-                b.before_compute(list);
+                if !regions {
+                    b.before_compute(list);
+                }
                 // SAFETY: an open list with the compute step bound; our arguments.
                 unsafe { list.list.ExecuteIndirect(&dispatch, 1, &b.args, at, None, 0) };
                 b.before_draw(list);
-                ran = self.emulated_draw(list, p, e, b);
+                ran = self.emulated_draw(list, p, e, b, if regions { slot + 1 } else { 0 });
                 if ran {
                     let draw_at = at + crate::mesh_emu::DRAW_ARGS_AT;
                     // SAFETY: an open list with the draw step bound; our arguments.
                     unsafe { list.list.ExecuteIndirect(&draw, 1, &b.args, draw_at, None, 0) };
                 }
-                b.after_draw(list);
+                if !regions {
+                    b.after_draw(list);
+                }
             } else {
                 why("mesh emulation: the compute step could not be bound");
             }
@@ -5514,13 +5537,13 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("indirect"));
         let base = if max > 1 { larp_shader::emit::INDIRECT_SLOT_MAP_FLAG } else { 0 };
-        let mut ran = self.emulated_compute(list, e, b, base);
+        let mut ran = self.emulated_compute(list, e, b, base, 0);
         if ran {
             b.before_compute(list);
             // SAFETY: an open list with the compute step bound; our arguments.
             unsafe { list.list.ExecuteIndirect(&dispatch, 1, &b.args, 0, None, 0) };
             b.before_draw(list);
-            ran = self.emulated_draw(list, p, e, b);
+            ran = self.emulated_draw(list, p, e, b, 0);
             if ran {
                 // SAFETY: an open list with the draw step bound; our arguments.
                 unsafe { list.list.ExecuteIndirect(&draw, 1, &b.args, crate::mesh_emu::DRAW_ARGS_AT, None, 0) };

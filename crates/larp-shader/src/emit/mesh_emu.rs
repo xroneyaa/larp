@@ -181,6 +181,28 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
         )
     };
 
+    // A run's dispatch drew from its own part of the output (`larp_gpu::mesh_emu` regions):
+    // `b0`'s word 1 is its entry in the region table at byte b0.z of the output (`t0`), where
+    // the run's prep wrote its first group; 0 for none. (`SV_VertexID` does not count the draw's
+    // first vertex, so that cannot place it.)
+    let group_idx = {
+        let cbv = s.emu_cbv_handle();
+        let k0 = s.m.i32(0);
+        let row = s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cbv, k0]);
+        let entry = s.m.extract(e, row, 1);
+        let table = s.m.extract(e, row, 2);
+        let k2 = s.m.i32(2);
+        let off = s.m.bin(e, Bin::Shl, entry, k2);
+        let at = s.m.bin(e, Bin::Add, table, off);
+        let mask1 = s.m.i8(1);
+        let align4 = s.m.i32(4);
+        let r = s.op(e, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[buf, at, undef_i32, mask1, align4]);
+        let f = s.m.extract(e, r, 0);
+        let first = s.m.cast(e, Cast::Bitcast, f, i32t);
+        let named = s.m.cmp(e, pred::NE, entry, k0);
+        let region = s.m.select(e, named, first, k0);
+        s.m.bin(e, Bin::Add, group_idx, region)
+    };
     let group_stride = s.m.i32(emu.group_bytes());
     let group_base = s.m.bin(e, Bin::Mul, group_idx, group_stride);
     let k2 = s.m.i32(2);
