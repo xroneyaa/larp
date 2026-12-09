@@ -8707,7 +8707,7 @@ impl Host {
             let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(up.len());
             for send in up {
                 if send.own_buffer() {
-                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                    retired_bytes = retired_bytes.saturating_add(send.spans.total_len() as usize);
                     retired_up.push(send.upload);
                 }
                 retired_shadows.push(send.copy);
@@ -8760,7 +8760,7 @@ impl Host {
             // Until this submission has finished (it is counted started);
             // an arena's piece is kept by its arena until then.
             if send.own_buffer() {
-                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_bytes = retired_bytes.saturating_add(send.spans.total_len() as usize);
                 retired_up.push(send.upload);
             }
             held.push(send.copy);
@@ -20682,6 +20682,17 @@ pub(crate) mod pix_test_support {
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
     }
+
+    #[test]
+    fn mesh_args_held_transfers_ownership_on_split() {
+        let pre = mock_host_list().0;
+        let next = mock_host_list().0;
+        pre.hold_mesh_args();
+        assert!(pre.take_mesh_args_held());
+        assert!(!pre.take_mesh_args_held());
+        next.hold_mesh_args();
+        assert!(next.take_mesh_args_held());
+    }
 }
 
 #[cfg(test)]
@@ -20748,16 +20759,5 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
-    }
-
-    #[test]
-    fn mesh_args_held_transfers_ownership_on_split() {
-        let pre = fake_host_list().0;
-        let next = fake_host_list().0;
-        pre.hold_mesh_args();
-        assert!(pre.take_mesh_args_held());
-        assert!(!pre.take_mesh_args_held());
-        next.hold_mesh_args();
-        assert!(next.take_mesh_args_held());
     }
 }
