@@ -194,7 +194,35 @@ const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_
 pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
     let mut size = 0u32;
     // SAFETY: a plain query on a live object; no data is asked for, only its size.
-    unsafe { resource.GetPrivateData(&KEY, &mut size, None) }.is_ok() && size != 0
+    let asked = unsafe { resource.GetPrivateData(&KEY, &mut size, None) };
+    held(&asked, size)
+}
+
+/// Whether a size query of private data ([`pooled`]) found some: the runtime
+/// answers it with S_OK and the size; an answer of DXGI_ERROR_MORE_DATA (the
+/// contract of a buffer too small) with a size is taken as found too, so the
+/// answer does not hang on which of the two a runtime gives.
+fn held(asked: &windows::core::Result<()>, size: u32) -> bool {
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA;
+    size != 0 && asked.as_ref().map_or_else(|e| e.code() == DXGI_ERROR_MORE_DATA, |()| true)
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::held;
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND};
+
+    /// A size query that found data says so by either answer, with a size; none
+    /// found (DXGI_ERROR_NOT_FOUND, or no size) is not held.
+    #[test]
+    fn found_by_either_answer_with_a_size() {
+        assert!(held(&Ok(()), 8));
+        assert!(held(&Err(DXGI_ERROR_MORE_DATA.into()), 8));
+        assert!(!held(&Ok(()), 0));
+        assert!(!held(&Err(DXGI_ERROR_MORE_DATA.into()), 0));
+        assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 0));
+        assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 8));
+    }
 }
 
 /// `resource`, placed in `heap`, holds it until the host destroys it.

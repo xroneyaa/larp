@@ -1180,41 +1180,48 @@ fn zero_textures(list: &HostList, read: &Read) {
 /// `texture`, in RENDER_TARGET, to zero.
 fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6]) {
     use windows::Win32::Graphics::Direct3D12::*;
+    // A view a clear: each subresource of the range its own slot of a heap of
+    // this thread's, grown to the most a call has needed. (A clear's view is
+    // read when the clear is recorded, as for every non-shader-visible view, so
+    // the slots are free again once the call returns.)
     thread_local! {
-        static VIEW: std::cell::OnceCell<Option<ID3D12DescriptorHeap>> = const { std::cell::OnceCell::new() };
+        static VIEWS: std::cell::RefCell<Option<(ID3D12DescriptorHeap, u32)>> = const { std::cell::RefCell::new(None) };
     }
     // SAFETY: a plain query on a live resource.
     let desc = unsafe { texture.GetDesc() };
     let mips = u32::from(desc.MipLevels).max(1);
     let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
-    let (mip_range, slice_range) = if sub[0] == ALL_SUBRESOURCES {
-        (0..mips, 0..slices)
-    } else if sub[1] == 0 {
-        let (mip, slice) = (sub[0] % mips, (sub[0] / mips) % slices);
-        (mip..mip + 1, slice..slice + 1)
-    } else {
-        (sub[0]..(sub[0] + sub[1]).min(mips), sub[2]..(sub[2] + sub[3].max(1)).min(slices))
-    };
-    VIEW.with(|view| {
-        let Some(heap) = view.get_or_init(|| {
-            let host = crate::host::host()?;
+    let (mip_range, slice_range) = clear_ranges(mips, slices, sub);
+    let count = mip_range.len() as u32 * slice_range.len() as u32;
+    if count == 0 {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    VIEWS.with(|views| {
+        let mut views = views.borrow_mut();
+        if views.as_ref().is_none_or(|(_, capacity)| *capacity < count) {
+            let capacity = count.max(16);
             // SAFETY: a plain creation on our device.
-            unsafe {
+            let made = unsafe {
                 host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                    NumDescriptors: 1,
+                    NumDescriptors: capacity,
                     ..Default::default()
                 })
-            }
-            .ok()
-        }) else {
-            return;
+            };
+            let Ok(made) = made else { return };
+            *views = Some((made, capacity));
+        }
+        let Some((heap, _)) = views.as_ref() else { return };
+        // SAFETY: plain queries of a live heap and device.
+        let (start, step) = unsafe {
+            (heap.GetCPUDescriptorHandleForHeapStart(), host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV))
         };
-        let Some(host) = crate::host::host() else { return };
-        // SAFETY: a plain query of a live heap.
-        let handle = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let mut slot = 0usize;
         for mip in mip_range {
             for slice in slice_range.clone() {
+                let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * step as usize };
+                slot += 1;
                 let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: desc.Format, ..Default::default() };
                 match desc.Dimension {
                     D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
@@ -1232,8 +1239,8 @@ fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub:
                     }
                     _ => return,
                 }
-                // SAFETY: our heap's one slot, a live resource and a view
-                // of a subresource it has; the clear reads the view now.
+                // SAFETY: a slot of our heap no other clear of this call
+                // uses, a live resource and a view of a subresource it has.
                 unsafe {
                     host.device.CreateRenderTargetView(texture, Some(&view), handle);
                     list.ClearRenderTargetView(handle, &[0.0; 4], None);
@@ -1241,6 +1248,21 @@ fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub:
             }
         }
     });
+}
+
+/// The mips and slices [`clear_range`] clears for a barrier's subresource
+/// range `sub` of a texture of `mips` levels and `slices` slices: all, one
+/// subresource by index (`sub[1] == 0`), or a range of each, cut to the
+/// texture's.
+fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>, std::ops::Range<u32>) {
+    if sub[0] == ALL_SUBRESOURCES {
+        (0..mips, 0..slices)
+    } else if sub[1] == 0 {
+        let (mip, slice) = (sub[0] % mips, (sub[0] / mips) % slices);
+        (mip..mip + 1, slice..slice + 1)
+    } else {
+        (sub[0]..(sub[0] + sub[1]).min(mips), sub[2]..(sub[2] + sub[3].max(1)).min(slices))
+    }
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
@@ -1787,6 +1809,27 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The clears of a barrier's range: each named subresource once (each
+    /// takes its own view slot in [`clear_range`], in this order), for all, one
+    /// by index, and a range of mips and slices of an array.
+    #[test]
+    fn each_subresource_of_a_range_is_cleared_once() {
+        let pairs = |(m, s): (std::ops::Range<u32>, std::ops::Range<u32>)| {
+            m.flat_map(move |mip| s.clone().map(move |slice| (mip, slice))).collect::<Vec<_>>()
+        };
+        let all = pairs(clear_ranges(4, 3, [ALL_SUBRESOURCES, 0, 0, 0, 0, 0]));
+        assert_eq!(all.len(), 12);
+        let mut unique = all.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 12, "a subresource cleared twice: {all:?}");
+        // Subresource 5 of 4 mips: mip 1 of slice 1.
+        assert_eq!(pairs(clear_ranges(4, 3, [5, 0, 0, 0, 0, 0])), [(1, 1)]);
+        // Mips 1-2 of slices 0-2, and a range cut to the texture's.
+        assert_eq!(pairs(clear_ranges(4, 3, [1, 2, 0, 3, 0, 0])), [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)]);
+        assert_eq!(pairs(clear_ranges(4, 3, [3, 5, 2, 9, 0, 0])), [(3, 2)]);
+    }
 
     /// Only an entry that discards a texture straight
     /// into a layout it is read in is cleared; one into a layout it is then
