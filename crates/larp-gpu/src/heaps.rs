@@ -56,16 +56,52 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// A heap's size, and the largest buffer cut from one (larger ones are
-/// committed, as before).
+/// A heap's default size, and the largest buffer cut from one (larger ones are
+/// committed, as before). On `<= 6 GiB` cards, card-memory heaps use 32 MiB so
+/// unused slack and the empty spare heap do not tie up hundreds of MiB of VRAM.
 const HEAP: u64 = 128 << 20;
+const CARD_HEAP_LOW_VRAM: u64 = 32 << 20;
+const LOW_VRAM_CEILING: u64 = 6 << 30;
 const MOST: u64 = 32 << 20;
 
+fn card_heap_bytes_for(dedicated_vram: u64) -> u64 {
+    if dedicated_vram > 0 && dedicated_vram <= LOW_VRAM_CEILING {
+        CARD_HEAP_LOW_VRAM
+    } else {
+        HEAP
+    }
+}
+
+fn card_heap_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let dedicated = crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory());
+        card_heap_bytes_for(dedicated)
+    })
+}
+
+fn heap_bytes(kind: Kind) -> u64 {
+    if kind == Kind::Card { card_heap_bytes() } else { HEAP }
+}
+
+fn most_bytes_for(kind: Kind, card_heap: u64) -> u64 {
+    if kind == Kind::Card { (card_heap / 2).min(MOST) } else { MOST }
+}
+
+fn most_bytes(kind: Kind) -> u64 {
+    most_bytes_for(kind, card_heap_bytes())
+}
+
 /// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
-/// where it is larger than [`MOST`] (the caller commits it).
-fn piece_len(size: u64) -> Option<u64> {
+/// where it is larger than `most` (the caller commits it).
+fn piece_len_for(size: u64, most: u64) -> Option<u64> {
     let len = size.max(1).next_multiple_of(STEP);
-    (len <= MOST).then_some(len)
+    (len <= most).then_some(len)
+}
+
+#[cfg(test)]
+fn piece_len(size: u64) -> Option<u64> {
+    piece_len_for(size, MOST)
 }
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
@@ -94,12 +130,13 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    size: u64,
     free: Free,
 }
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free.empty(HEAP)
+        self.free.empty(self.size)
     }
 }
 
@@ -227,8 +264,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let size = heap_bytes(kind);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -255,8 +293,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::residency::set_heap(
         device,
         &heap,
@@ -265,7 +303,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let made = Heap {
         heap: heap.clone(),
-        free: Free::first_taken(HEAP, len),
+        size,
+        free: Free::first_taken(size, len),
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -307,7 +346,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -388,7 +427,7 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    let len = piece_len(size)?;
+    let len = piece_len_for(size, most_bytes(kind))?;
     let (heap, number, at) = take(device, kind, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -489,7 +528,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    if len == 0 || !len.is_multiple_of(STEP) || len > most_bytes(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -561,5 +600,20 @@ mod tests {
         free.give_back(at, len);
         assert!(free.empty(HEAP));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &HEAP)]);
+    }
+
+    #[test]
+    fn card_heap_size_shrinks_only_for_six_gib_and_smaller_cards() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(card_heap_bytes_for(0), HEAP);
+        assert_eq!(card_heap_bytes_for(4 * GIB), CARD_HEAP_LOW_VRAM);
+        assert_eq!(card_heap_bytes_for(5_966 << 20), CARD_HEAP_LOW_VRAM);
+        assert_eq!(card_heap_bytes_for(6 * GIB), CARD_HEAP_LOW_VRAM);
+        assert_eq!(card_heap_bytes_for(6 * GIB + 1), HEAP);
+        assert_eq!(card_heap_bytes_for(8 * GIB), HEAP);
+        // Low-VRAM card heaps still accommodate 4 MiB geometry sparse chunks (up to 16 MiB).
+        assert_eq!(most_bytes_for(Kind::Card, CARD_HEAP_LOW_VRAM), 16 << 20);
+        assert_eq!(most_bytes_for(Kind::Card, HEAP), MOST);
+        assert_eq!(most_bytes_for(Kind::Upload, CARD_HEAP_LOW_VRAM), MOST);
     }
 }

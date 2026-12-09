@@ -61,9 +61,29 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
+/// The default size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+const LOW_VRAM_BLOCK: u64 = 16 << 20;
+const LOW_VRAM_CEILING: u64 = 6 << 30;
+
+fn block_bytes_for(dedicated_vram: u64) -> u64 {
+    if dedicated_vram > 0 && dedicated_vram <= LOW_VRAM_CEILING {
+        LOW_VRAM_BLOCK
+    } else {
+        BLOCK
+    }
+}
+
+/// Effective heap block size: 16 MiB on `<= 6 GiB` cards to reduce unused free
+/// space across the three texture pools, 64 MiB otherwise.
+pub(crate) fn block_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let dedicated = crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory());
+        block_bytes_for(dedicated)
+    })
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -85,7 +105,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block_bytes(), &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -94,7 +114,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block_bytes() >> 20
                     );
                     Some(allocator)
                 }
@@ -120,7 +140,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block_bytes());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -188,4 +208,21 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_size_shrinks_only_for_six_gib_and_smaller_cards() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(block_bytes_for(0), BLOCK);
+        assert_eq!(block_bytes_for(4 * GIB), LOW_VRAM_BLOCK);
+        assert_eq!(block_bytes_for(5_966 << 20), LOW_VRAM_BLOCK);
+        assert_eq!(block_bytes_for(6 * GIB), LOW_VRAM_BLOCK);
+        assert_eq!(block_bytes_for(6 * GIB + 1), BLOCK);
+        assert_eq!(block_bytes_for(8 * GIB), BLOCK);
+        assert_eq!(block_bytes_for(12 * GIB), BLOCK);
+    }
 }
