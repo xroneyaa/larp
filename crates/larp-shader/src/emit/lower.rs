@@ -17024,6 +17024,7 @@ mod int_image_load_tests {
             outputs: vec![element("SV_Target", 16, 0, 15)],
             prims: Vec::new(),
             mesh_stride: 0,
+            emulate_mesh: false,
         })
         .expect("lower");
         lowered.dxil

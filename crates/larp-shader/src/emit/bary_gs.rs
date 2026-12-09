@@ -659,6 +659,7 @@ mod tests {
                 outputs: vec![target],
                 prims: Vec::new(),
                 mesh_stride: 0,
+                emulate_mesh: false,
             });
             lower::TEST_EMULATE_BARYCENTRICS.set(None);
             let l = lowered.expect("lower");
@@ -678,6 +679,7 @@ mod tests {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                mesh_emu: None,
             }
         }
 
@@ -739,6 +741,7 @@ mod tests {
                 lds_meetings: [0; 2],
                 constant_reads: Vec::new(),
                 slot_views: Vec::new(),
+                mesh_emu: None,
             }
         }
 
