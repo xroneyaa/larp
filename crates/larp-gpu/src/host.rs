@@ -2654,9 +2654,35 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
         "host device: unsupported GPU: it does not support {missing}, which translated pipelines require \
          (D3D12 would refuse them with E_INVALIDARG and the world would not draw). This is a missing GPU \
          capability, not a lost device. GPUs lacking required D3D12 shader capabilities (GTX 10-series, \
-         RX 5000 / RDNA 1, Vega, many integrated GPUs) are not supported: {SUPPORTED_GPUS}.{}",
+         RX 5000 / RDNA 1, Vega, many integrated GPUs) depend on larp's emulation of them, turned off \
+         here by LARP_EMULATE_BARYCENTRICS=0 or LARP_MESH_EMULATION=0: {SUPPORTED_GPUS}.{}",
         if wine { WINE_SHADER_CAPS } else { "" }
     )
+}
+
+/// The startup line for a GPU that runs on emulated shader capabilities, None if it needs
+/// none: which fallbacks are in use, so a report says it.
+fn shader_fallbacks_note(barycentrics: bool, mesh_shaders: bool) -> Option<String> {
+    let what = match (barycentrics, mesh_shaders) {
+        (false, false) => return None,
+        (true, true) => "SV_Barycentrics and mesh shaders",
+        (true, false) => "SV_Barycentrics",
+        (false, true) => "mesh shaders",
+    };
+    Some(format!(
+        "host device: no {what} on this GPU; larp emulates them (LARP_EMULATE_BARYCENTRICS, \
+         LARP_MESH_EMULATION). Expect lower frame rates than on a GPU that has them."
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn shader_fallbacks_note_names_the_emulated_caps() {
+    assert_eq!(shader_fallbacks_note(false, false), None);
+    let both = shader_fallbacks_note(true, true).unwrap();
+    assert!(both.contains("SV_Barycentrics and mesh shaders"), "{both}");
+    let mesh = shader_fallbacks_note(false, true).unwrap();
+    assert!(mesh.contains("no mesh shaders") && !mesh.contains("Barycentrics on"), "{mesh}");
 }
 
 /// Whether pixel programs read emulated barycentrics: on a device that reports no
@@ -2707,17 +2733,18 @@ fn nvidia_adapters_are_known_by_vendor_or_name() {
 /// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
 fn require_shader_caps(device: &ID3D12Device) {
     // Barycentrics the translator emulates are not missing.
-    let barycentrics = if larp_shader::emit::barycentrics_emulated() {
-        Some(true)
-    } else {
-        barycentrics_supported(device)
-    };
+    let emulated_barycentrics = larp_shader::emit::barycentrics_emulated();
+    let barycentrics =
+        if emulated_barycentrics { Some(true) } else { barycentrics_supported(device) };
     // Mesh shaders the host emulates (`crate::mesh_emu`) are not missing either; only
     // `LARP_MESH_EMULATION=0` leaves a GPU without them to be refused.
-    let mesh_shaders = match mesh_shaders_supported(device) {
-        Some(false) if std::env::var("LARP_MESH_EMULATION").as_deref() != Ok("0") => Some(true),
-        other => other,
-    };
+    let reported_mesh_shaders = mesh_shaders_supported(device);
+    let emulated_mesh_shaders = reported_mesh_shaders == Some(false)
+        && std::env::var("LARP_MESH_EMULATION").as_deref() != Ok("0");
+    let mesh_shaders = if emulated_mesh_shaders { Some(true) } else { reported_mesh_shaders };
+    if let Some(line) = shader_fallbacks_note(emulated_barycentrics, emulated_mesh_shaders) {
+        tracing::warn!("{line}");
+    }
     match required_shader_caps(barycentrics, mesh_shaders) {
         RequiredShaderCaps::Supported => {}
         RequiredShaderCaps::Unknown {
