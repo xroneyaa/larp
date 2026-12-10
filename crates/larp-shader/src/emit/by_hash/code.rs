@@ -750,5 +750,81 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             // 1d8 s_nop 0
         ],
     },
+    // The phone's screen, the program that draws it (909d7b7af414d9e0, PS_DeferredTextured,
+    // drawn as a mesh, after the phone's body with 68cf7088c42fc83f): its emissive in the
+    // G-buffer (mrt5, RGB9E5-like) is the screen's colour times the lux buffer's second dword
+    // (`s_buffer_load_dword .., s[56:59], 0x4`), 1/L. L is ComputeLuxCompressionInfoSmooth's
+    // level (3fe821a8916a4564: [L, 1/L, 8, 1/8]): it rises with the scene's luminance up to its
+    // cap, 256, and the lighting (TL_PS_*EMISSIVE) multiplies the emissive back by L. On the
+    // screen the phone is then its colour times the exposure alone: readable in the evening
+    // (L 10.7, exposure 0.205), a thousand times darker at noon (L 256, exposure 1.97e-4),
+    // black under its reflection.
+    //
+    // The replacement takes max(1/L, L^1.5/512) in place of 1/L, in both of the program's ways
+    // to the emissive (0x1638 and 0x172c): unchanged up to L = 12 (evening, night), 8 in place
+    // of 1/256 at L = 256, the screen there about twice as bright as in the evening (the
+    // exposure falls about as L^-2.2 between the two measures). L^1.5/512 is taken on the
+    // bits: b + b/2 less 0x24400000 (exact at powers of two, within 8% between them; 0 if that
+    // borrows). Both dwords are loaded into s[6:7], s9 holds b/2: none of the three is read
+    // again after 0x1638 (the only branch from there goes forward). The lux values are
+    // positive, so the unsigned maximum of their bits is that of the numbers. For lack of room,
+    // the channels lose their `v_min_f32 .., 65000`: the `v_med3_f32 .., 0, 65408` after it
+    // still clamps them, at the format's largest value.
+    Code {
+        len: 7040,
+        fnv: 0x9d88_3fda_e7bb_eed0,
+        from: 0x1638,
+        to: 0x166c,
+        every_host: true,
+        words: &[
+            0xF424_019C, // 1638 s_buffer_load_dwordx2 s[6:7], s[56:59], 0x0: L, 1/L
+            0xFA00_0000, // 163c
+            0x7E38_0284, // 1640 v_mov_b32 v28, 4 (the title's)
+            0xBF8C_C07F, // 1644 s_waitcnt lgkmcnt(0)
+            0x9009_8106, // 1648 s_lshr_b32 s9, s6, 1
+            0x8006_0906, // 164c s_add_u32 s6, s6, s9
+            0x8086_FF06, // 1650 s_sub_u32 s6, s6, lit(0x24400000): L^1.5/512
+            0x2440_0000, // 1654
+            0x8506_0680, // 1658 s_cselect_b32 s6, 0, s6
+            0x8486_0706, // 165c s_max_u32 s6, s6, s7
+            0x0E20_2606, // 1660 v_mul_legacy_f32 v16, s6, v19 (the title's at 0x1648)
+            0x0E22_2806, // 1664 v_mul_legacy_f32 v17, s6, v20
+            0x0E24_2C06, // 1668 v_mul_legacy_f32 v18, s6, v22
+        ],
+    },
+    // The same program, its other way (the emissive with the normal packed beside it): the
+    // load (s4 in the title's) into s[6:7]...
+    Code {
+        len: 7040,
+        fnv: 0x9d88_3fda_e7bb_eed0,
+        from: 0x172c,
+        to: 0x1734,
+        every_host: true,
+        words: &[
+            0xF424_019C, // 172c s_buffer_load_dwordx2 s[6:7], s[56:59], 0x0: L, 1/L
+            0xFA00_0000, // 1730
+        ],
+    },
+    // ...and the factor where it is used.
+    Code {
+        len: 7040,
+        fnv: 0x9d88_3fda_e7bb_eed0,
+        from: 0x176c,
+        to: 0x1798,
+        every_host: true,
+        words: &[
+            0xBF8C_C07F, // 176c s_waitcnt lgkmcnt(0)
+            0x9009_8106, // 1770 s_lshr_b32 s9, s6, 1
+            0x8006_0906, // 1774 s_add_u32 s6, s6, s9
+            0x8086_FF06, // 1778 s_sub_u32 s6, s6, lit(0x24400000): L^1.5/512
+            0x2440_0000, // 177c
+            0x8506_0680, // 1780 s_cselect_b32 s6, 0, s6
+            0x8486_0706, // 1784 s_max_u32 s6, s6, s7
+            0x0E26_2606, // 1788 v_mul_legacy_f32 v19, s6, v19 (the title's at 0x1770)
+            0x0E28_2806, // 178c v_mul_legacy_f32 v20, s6, v20
+            0x0E2C_2C06, // 1790 v_mul_legacy_f32 v22, s6, v22
+            0x0E40_3B1B, // 1794 v_mul_legacy_f32 v32, v27, v29 (0x177c)
+        ],
+    },
 ]
 }
