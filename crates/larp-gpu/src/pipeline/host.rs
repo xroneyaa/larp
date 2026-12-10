@@ -1400,11 +1400,15 @@ impl HostPipeline {
             }
         };
         crate::host::name(&cs_pso, || format!("mesh emulation {shaders:?}"));
+        let cs_pso_unk = cs_pso.cast::<windows::core::IUnknown>().ok();
+        let cs_root_unk = cs_root.cast::<windows::core::IUnknown>().ok();
         let cs = HostPipeline {
             compute: true,
             mesh: false,
             pso: cs_pso,
             root: cs_root,
+            pso_unk: cs_pso_unk,
+            root_unk: cs_root_unk,
             stages: vec![stage],
             name: format!("{shaders:?} (mesh emulation)"),
             slots: 0,
@@ -1507,11 +1511,15 @@ impl HostPipeline {
         };
         tracing::trace!(?shaders, group_bytes = emu.group_bytes(), "host pipeline: made (mesh emulation)");
         crate::host::name(&pso, || format!("{shaders:?} (mesh emulation)"));
+        let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
+        let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
             compute: false,
             mesh: true,
             pso,
             root,
+            pso_unk,
+            root_unk,
             stages,
             name: format!("{shaders:?}"),
             slots: 0,
