@@ -532,7 +532,10 @@ const NO_RT_DEFAULTS: &[(&str, f64)] = &[
     // Rasterized sun & contact shadows (with PR #710/#4426 fixes and all cascades kept).
     ("directional_shadow_quality", 2.0),              // high (2048; power-of-two avoids NVIDIA mip bug)
     ("shadow_soft_shadows", 1.0),                     // medium (smooth penumbras)
-    ("directional_screen_space_shadow_quality", 1.0), // 1 (contact shadows)
+    ("directional_screen_space_shadow_quality", 0.5), // 0.5 (medium contact shadows under vehicles/objects)
+    ("world_height_shadow_quality", 0.5),             // 0.5 (medium world height-map shadows)
+    ("local_shadow_quality", 0.0),                    // low (headlights/lamps keep shadows at low cost)
+    ("shadow_grass_shadows", 0.0),                    // off
     ("shadow_particle_shadows", 0.0),                 // off
     ("shadow_long_shadows", 0.0),                     // off
     // Safe Pascal / 6 GB performance defaults that preserve water, shadows, and character detail:
@@ -543,6 +546,8 @@ const NO_RT_DEFAULTS: &[(&str, f64)] = &[
     ("water_reflection_ssr", 0.0),                    // off
     ("tessellation", 0.0),                            // low
     ("tree_tessellation_enabled", 0.0),               // off
+    ("pom_quality", 0.0),                             // low (cut close-up road/surface POM raymarch)
+    ("decal_quality", 1.0),                           // medium (lighter close-up vehicle/road decals)
     ("ssro_sample_count", 1.0),                       // 1
     ("heat_haze", 0.0),                               // off
     ("motion_blur", 0.0),                             // off
@@ -551,7 +556,9 @@ const NO_RT_DEFAULTS: &[(&str, f64)] = &[
     ("fur_display_quality", 0.0),                     // low
     ("hair_gpu_memory_budget", 0.0),                  // low
     ("hair_simulation_quality", 0.0),                 // low
-    ("vehicle_hd_count", 2.0),                        // 2
+    ("vehicle_hd_count", 0.0),                        // 0 (avoid close-up HD showroom meshlet promotion)
+    ("vehicle_lod_bias", -0.5),                       // -0.5 (0.5x vehicle LOD distance per RE-verified PR #3289)
+    ("damage_models_enabled", 0.0),                   // off (disable close-up vehicle deformation buffers)
     ("map_msaa", 0.0),                                // off
     ("vrs_enabled", 0.0),                             // off
     ("lens_flares_screen_res_div_exponent", 2.0),     // 2
