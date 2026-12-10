@@ -529,25 +529,44 @@ const NO_RT_DEFAULTS: &[(&str, f64)] = &[
     ("global_illumination_quality", 0.0),             // low
     ("reflection_quality", 0.0),                      // low
     ("bvh_quality", 0.0),                             // low
-    // Rasterized sun & contact shadows (with PR #710/#4426 fixes and all cascades kept).
-    ("directional_shadow_quality", 2.0),              // high (2048; power-of-two avoids NVIDIA mip bug)
-    ("shadow_soft_shadows", 1.0),                     // medium (smooth penumbras)
-    ("directional_screen_space_shadow_quality", 0.5), // 0.5 (medium contact shadows under vehicles/objects)
-    ("world_height_shadow_quality", 0.5),             // 0.5 (medium world height-map shadows)
+    // Rasterized sun & indoor shadows:
+    // - directional_shadow_quality = 1 (medium 1024 power-of-two: 4x fewer shadow pixels than 2048)
+    // - shadow_soft_shadows = 0 (low: hides blocky 16x16 shadow tiles indoors/on walls & removes 12-tap PCSS cost)
+    // - directional_screen_space_shadow_quality = 0 (ambient.rs crease AO provides contact shadows much faster)
+    ("directional_shadow_quality", 1.0),              // medium (1024; fast & sharp power-of-two)
+    ("shadow_soft_shadows", 0.0),                     // low (fixes blocky 16x16 wall/building shadow tiles + boosts FPS)
+    ("directional_screen_space_shadow_quality", 0.0), // 0 (off; fast crease AO handles contact shadows)
+    ("world_height_shadow_quality", 0.0),             // 0 (off)
     ("local_shadow_quality", 0.0),                    // low (headlights/lamps keep shadows at low cost)
+    ("shadow_alpha_shadow_quality", 0.0),             // low
+    ("shadow_alpha_tinted_shadows", 0.0),             // off
     ("shadow_grass_shadows", 0.0),                    // off
     ("shadow_particle_shadows", 0.0),                 // off
     ("shadow_long_shadows", 0.0),                     // off
-    // Safe Pascal / 6 GB performance defaults that preserve water, shadows, and character detail:
+    // Safe Pascal / 6 GB performance defaults (water stays blue thanks to format-scoped #1818 + VODKA #142):
+    ("draw_scale", 0.5),                              // 50% (live draw-distance scale; cuts CPU/mesh_emu calls, adjustable in F10)
+    ("lighting_quality", 0.0),                        // low
+    ("subsurface_scatter_quality", 0.0),              // low
+    ("alpha_transmission", 0.0),                      // off
     ("volumetrics_quality", 0.0),                     // low
     ("volumetrics_lighting_quality", 0.0),            // low
     ("volumetrics_raymarch_resolution_unclamped", 0.0), // off
+    ("water_quality", 0.0),                           // low
+    ("water_lighting_quality", 0.0),                  // low
+    ("water_simulation_quality", 0.0),                // low
+    ("water_surface_wave_sim_quality", 0.0),          // low
     ("water_tessellation_quality", 0.0),              // low
     ("water_reflection_ssr", 0.0),                    // off
+    ("water_reflection_res_x", 256.0),                // 256
+    ("water_reflection_res_y", 128.0),                // 128
     ("tessellation", 0.0),                            // low
     ("tree_tessellation_enabled", 0.0),               // off
+    ("tree_quality", 0.0),                            // low
+    ("imposter_quality", 0.0),                        // low
+    ("deepsurface_quality", 0.0),                     // low
     ("pom_quality", 0.0),                             // low (cut close-up road/surface POM raymarch)
-    ("decal_quality", 1.0),                           // medium (lighter close-up vehicle/road decals)
+    ("decal_quality", 0.0),                           // low
+    ("timecycle_quality", 0.0),                       // low
     ("ssro_sample_count", 1.0),                       // 1
     ("heat_haze", 0.0),                               // off
     ("motion_blur", 0.0),                             // off

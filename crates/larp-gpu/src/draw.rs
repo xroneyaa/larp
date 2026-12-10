@@ -1673,12 +1673,21 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 static SHADOW_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// `LARP_SKIP_SHADOW_MESH`: the sun's shadow cascades whose mesh draws are
-/// kept (the nearest ones), `None` for all of them (`0`, `off`, or unset).
+/// kept (the nearest ones), `None` for all of them (`0`, `off`).
+/// Unset defaults to `Some(2)` (`far`) when `!host_inline_rt()`, keeping cascades 0 & 1
+/// plus all indoor/local lamp shadows while saving GPU frame time on far cascades.
 /// `far` (or `1`, `on`) keeps two, `keep=N` keeps N, `all` none. Read once.
 fn far_shadow_keep() -> Option<u32> {
     static KEEP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
         let Ok(raw) = std::env::var("LARP_SKIP_SHADOW_MESH") else {
+            if !larp_shader::emit::host_inline_rt() {
+                tracing::info!(
+                    keep = 2,
+                    "shadows: far sun shadow cascades left out for mesh draws on non-RT card (LARP_SKIP_SHADOW_MESH=0 keeps all)"
+                );
+                return Some(2);
+            }
             return None;
         };
         let v = raw.trim().to_ascii_lowercase();
@@ -4745,14 +4754,14 @@ impl State {
     /// tables at the places Victory found them, else by format and size.
     /// Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{DEPTH, LIGHT, LIGHT_CB, LIGHT_FORMAT, MISS_DEPTH, MISS_LIGHT, RADIANCE, RADIANCE_FORMAT, Role};
+        use crate::ambient::{AIR, AIR_FORMAT, DEPTH, LIGHT, LIGHT_CB, LIGHT_FORMAT, MISS_DEPTH, MISS_LIGHT, RADIANCE, RADIANCE_FORMAT, Role};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
-        let roots = self.roots_ref(true);
         // Which surfaces the miss program's rays are of (its first root
         // constant): only opaque ones and the alpha layer's.
         if role == Role::Miss {
+            let roots = self.roots_ref(true);
             let layer = t
                 .used
                 .iter()
@@ -4765,6 +4774,8 @@ impl State {
                 return false;
             }
         }
+        let want_3d = role == Role::Air;
+        let roots = self.roots_ref(true);
         let entry = |(slot, offset): (u8, u32)| -> Option<(ID3D12Resource, D3D12_RESOURCE_DESC)> {
             let Some(&Root::Table(table)) = roots.get(usize::from(slot)) else {
                 return None;
@@ -4788,7 +4799,12 @@ impl State {
             let host = crate::resource::host_resource(resource as This)?.clone();
             // SAFETY: a live resource.
             let desc = unsafe { host.GetDesc() };
-            (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1).then_some((host, desc))
+            let dim_ok = if want_3d {
+                desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+            } else {
+                desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
+            };
+            dim_ok.then_some((host, desc))
         };
         let find = |kind: ResourceType, places: &[(u8, u32)], fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
             let used = |u: &&UsedResource| u.kind == kind && u.root == RootType::Table;
@@ -4807,17 +4823,20 @@ impl State {
             Role::Resolve => (&[LIGHT, LIGHT_CB], LIGHT_FORMAT),
             Role::Radiance => (&[RADIANCE], RADIANCE_FORMAT),
             Role::Miss => (&[MISS_LIGHT], RADIANCE_FORMAT),
+            Role::Air => (&[AIR], AIR_FORMAT),
         };
         let Some((image, of)) = find(ResourceType::Uav, places, &|d| {
             d.Format == format
                 || (role == Role::Resolve
                     && d.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS)
+                || (role == Role::Air
+                    && d.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT)
         }) else {
             once!(?role, program = %p.name, "no stand-in for the indirect light: no image of its format in the program's tables");
             return false;
         };
         let depth = match role {
-            Role::Radiance => None,
+            Role::Radiance | Role::Air => None,
             Role::Resolve => {
                 let fits = |d: &D3D12_RESOURCE_DESC| {
                     crate::ambient::depth_read(d.Format).is_some() && (d.Width, d.Height) == (of.Width, of.Height)
@@ -8086,7 +8105,8 @@ impl State {
         // The stand-in for reflections after the program that gives rays
         // that found nothing the sky (`crate::ambient`, `Role::Miss`).
         if kind == DISPATCH
-            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && let Some(role @ (crate::ambient::Role::Miss | crate::ambient::Role::Air)) =
+                p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, &p, role)
         {
