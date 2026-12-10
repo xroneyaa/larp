@@ -720,6 +720,63 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     }
 }
 
+/// `D3D12_BARRIER_FLAG_DISCARD`: prior texture contents are discarded across
+/// the layout transition.
+const BARRIER_FLAG_DISCARD: u32 = 1;
+
+/// Queue-specific UAV / COMMON enhanced-barrier layout values that may touch a
+/// depth texture's colour twin alongside generic `UNORDERED_ACCESS` / `COMMON`.
+fn layout_touches_twin(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_COMMON | LAYOUT_UNORDERED_ACCESS | 18 | 20 | 24 | 26
+    )
+}
+
+/// Pure decision helper for a depth-twin texture barrier: returns
+/// `(emit_global, twin_copy)` where `twin_copy` is `Some(true)` for `twin_in`
+/// (`depth -> twin`), `Some(false)` for `twin_out` (`twin -> depth`), or `None`.
+fn twin_barrier_actions(from: u32, to: u32, flags: u32) -> (bool, Option<bool>) {
+    let emit_global = layout_touches_twin(from) || layout_touches_twin(to);
+    let discarded = (flags & BARRIER_FLAG_DISCARD) != 0;
+    let copy = if to == LAYOUT_UNORDERED_ACCESS
+        && !discarded
+        && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+    {
+        Some(true)
+    } else if from == LAYOUT_UNORDERED_ACCESS
+        && !discarded
+        && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+    {
+        Some(false)
+    } else {
+        None
+    };
+    (emit_global, copy)
+}
+
+/// Deduplicates exact duplicate `Global` barriers in place and collapses the
+/// slice to `[FULL]` when `FULL` is already present.
+fn dedup_globals(kept: &mut Vec<Global>) {
+    if kept.len() <= 1 {
+        return;
+    }
+    if kept.contains(&FULL) {
+        kept.clear();
+        kept.push(FULL);
+        return;
+    }
+    let mut write = 0;
+    for read in 0..kept.len() {
+        let g = kept[read];
+        if !kept[..write].contains(&g) {
+            kept[write] = g;
+            write += 1;
+        }
+    }
+    kept.truncate(write);
+}
+
 impl Read {
     /// The kept entries that order execute-indirect after them also order
     /// the clamp's read of the record, a compute shader's (`crate::indirect`)
@@ -780,16 +837,16 @@ impl Read {
             }
         };
         if let Some(twin) = twin {
-            // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: its sync and access also as a global
-            // barrier, which orders the twin's writes and reads as the
-            // entry orders the depth texture's.
-            self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+            let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
+            if emit_global {
+                // The shaders' unordered access is the twin's, a texture the
+                // entry does not name: its sync and access also as a global
+                // barrier when entering, leaving, or staying in a twin layout.
+                self.take(Global { sync: r.sync, access: r.access });
+            }
+            if let Some(into_twin) = copy {
+                self.twins.push((into_twin, at, twin, r.sub));
             }
         }
         if self.direct && zeroes(r, &copy.texture) {
@@ -1001,6 +1058,9 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
+    if wait != Wait::ClampAfter {
+        list.bump_indirect_epoch();
+    }
     record(&list.list7, &[wait.global()], &[]);
 }
 
@@ -1049,6 +1109,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        dedup_globals(&mut read.kept);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1076,6 +1137,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if !read.kept.is_empty() {
                 list.noted_barrier();
             }
+            list.bump_indirect_epoch();
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if read.zeroed.is_empty() {

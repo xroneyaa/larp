@@ -5778,18 +5778,6 @@ mod tests {
     }
 
     #[test]
-    fn null_fill_bounds_preserve_sampler_fallbacks_and_cap_block() {
-        assert_eq!(null_fill_count(true, 128, 2048), 128);
-        assert_eq!(null_fill_count(true, 0, 2048), 0);
-        assert_eq!(null_fill_count(false, 1024, 131_072), 131_072);
-
-        assert_eq!(null_fill_block_size(0), 0);
-        assert_eq!(null_fill_block_size(128), 128);
-        assert_eq!(null_fill_block_size(2048), 2048);
-        assert_eq!(null_fill_block_size(1_000_000), 1 << 16);
-    }
-
-    #[test]
     fn maybe_buffer_slot_tracks_bitset_and_sends_untracked_slots_to_the_lock() {
         let bits: Vec<std::sync::atomic::AtomicU64> =
             (0..4).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();

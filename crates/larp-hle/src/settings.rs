@@ -29,7 +29,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
@@ -325,6 +325,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        Target::ScreenEffect(_) => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -373,6 +378,18 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        // Read once, at the first translation; the aim vignette by `apps/larp` through
+        // [`screen_effect_kept`].
+        Target::ScreenEffect(effect) => {
+            let kept = value.is_none_or(|v| v >= 0.5);
+            match effect {
+                ScreenEffect::DepthOfField => larp_gpu::shader_cache::ask_depth_of_field(kept),
+                ScreenEffect::Vignette => larp_gpu::shader_cache::ask_vignette(kept),
+                ScreenEffect::DarkEdges => larp_gpu::shader_cache::ask_dark_edges(kept),
+                ScreenEffect::HeatHaze => larp_gpu::shader_cache::ask_heat_haze(value.map(|v| v >= 0.5)),
+                ScreenEffect::AimVignette => {}
+            }
+        }
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
@@ -432,7 +449,7 @@ fn ours_status(target: Target) -> String {
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::DrawScale | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Language | Target::FirstPerson | Target::DrawScale | Target::ScreenEffect(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -509,6 +526,45 @@ const NO_RT_DEFAULTS: &[(&str, f64)] = &[
     ("shadow_grass_shadows", 0.0),                    // low
     ("shadow_particle_shadows", 0.0),                 // off
     ("shadow_long_shadows", 0.0),                     // off
+    // Additional Pascal / 6 GB performance defaults (can be overridden in settings.ini or F10):
+    ("heat_haze", 0.0),                               // off
+    ("motion_blur", 0.0),                             // off
+    ("draw_scale", 0.5),                              // 50% (cuts CPU draw calls live while keeping slider adjustable)
+    ("lighting_quality", 0.0),                        // low
+    ("local_shadow_quality", 0.0),                    // low
+    ("mirror_quality", 0.0),                          // low
+    ("particle_quality", 0.0),                        // low
+    ("alpha_transmission", 0.0),                      // low
+    ("decal_quality", 0.0),                           // low
+    ("deepsurface_quality", 0.0),                     // low
+    ("fur_display_quality", 0.0),                     // low
+    ("hair_gpu_memory_budget", 0.0),                  // low
+    ("hair_simulation_quality", 0.0),                 // low
+    ("pom_quality", 0.0),                             // low
+    ("shadow_alpha_shadow_quality", 0.0),             // low
+    ("shadow_alpha_tinted_shadows", 0.0),             // off
+    ("tree_quality", 0.0),                            // low
+    ("imposter_quality", 0.0),                        // low
+    ("vehicle_lod_bias", 0.5),                        // 0.5
+    ("vehicle_hd_count", 2.0),                        // 2
+    ("water_reflection_res_x", 256.0),                // 256
+    ("water_reflection_res_y", 128.0),                // 128
+    ("water_simulation_quality", 0.0),                // low
+    ("water_surface_wave_sim_quality", 0.0),          // low
+    ("world_height_shadow_quality", 0.0),             // 0
+    ("map_msaa", 0.0),                                // off
+    ("vrs_enabled", 0.0),                             // off
+    ("timecycle_quality", 0.0),                       // low
+    ("lens_flares_screen_res_div_exponent", 2.0),     // 2
+    ("decoration_texture_shift", 1.0),                // 1
+    ("texture_upgrades_a_frame", 2.0),                // 2
+    ("texture_streaming_quality", 0.0),               // low
+    ("texture_distance_all", 0.5),                    // 0.5
+    ("people_texture_limit", 1.0),                    // medium
+    ("people_props_texture_limit", 0.0),              // low
+    ("vehicle_texture_limit", 1.0),                   // medium
+    ("weapon_texture_limit", 1.0),                    // medium
+    ("damage_models_enabled", 0.0),                   // off
 ];
 
 /// `ray_tracing = off` in the settings file: run as on a card without inline ray tracing.
@@ -852,6 +908,19 @@ fn alt_enter_switched(borderless: bool) {
     }
 }
 
+/// Whether this run keeps one of the title's screen effects (the variable's value, else the
+/// file's at the start; kept at default and before the settings are loaded): for
+/// `apps/larp`'s patch before the title runs.
+pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
+    let guard = state();
+    let Some(s) = guard.as_ref() else { return true };
+    s.opts
+        .iter()
+        .find(|o| o.def.target == Target::ScreenEffect(effect))
+        .and_then(Opt::written)
+        .is_none_or(|v| v >= 0.5)
+}
+
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
@@ -1080,6 +1149,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::ScreenEffect(_)
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Language
@@ -1129,6 +1199,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::ScreenEffect(_)
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Language
@@ -1620,10 +1691,10 @@ mod tests {
         assert!(half_pick.is_some() && boost_pick.is_some());
 
         let mut opts = vec![
-            Opt { def: draw_def, wanted: half_pick, running: half_pick, queued: None, title: None, env: None },
-            Opt { def: lod_def, wanted: None, running: None, queued: None, title: Some(1.0), env: None },
-            Opt { def: grass_def, wanted: None, running: None, queued: None, title: Some(1.0), env: None },
-            Opt { def: cull_def, wanted: None, running: None, queued: None, title: Some(0.0), env: None },
+            Opt { def: draw_def, wanted: half_pick, running: half_pick, queued: None, title: None, env: None, host: None },
+            Opt { def: lod_def, wanted: None, running: None, queued: None, title: Some(1.0), env: None, host: None },
+            Opt { def: grass_def, wanted: None, running: None, queued: None, title: Some(1.0), env: None, host: None },
+            Opt { def: cull_def, wanted: None, running: None, queued: None, title: Some(0.0), env: None, host: None },
         ];
 
         let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];

@@ -51,6 +51,9 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
+    /// title's own look).
+    ScreenEffect(ScreenEffect),
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
@@ -73,6 +76,23 @@ pub enum Target {
     TrafficDensity,
 }
 
+/// One of the title's screen effects the layer can leave out ([`Target::ScreenEffect`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenEffect {
+    /// Depth of field: the circle of confusion made 0 (`larp_gpu::shader_cache`).
+    DepthOfField,
+    /// The vignette of the final composite (`larp_gpu::shader_cache`).
+    Vignette,
+    /// The darker vignette when aiming or moving fast (`apps/larp` `hooks::aim_vignette`).
+    AimVignette,
+    /// The screen gradient behind the dark screen edges, in the composite and the
+    /// local-exposure grid (`larp_gpu::shader_cache`).
+    DarkEdges,
+    /// Heat-haze shimmer distortion in `PS_EarlyComposite_HeatHaze_*` and
+    /// `CS_*ApplyDiffusionInScattering_HeatHaze` (`larp_gpu::shader_cache`).
+    HeatHaze,
+}
+
 impl Target {
     /// The text of what the layer does with one of its own options left
     /// at default; `None` for a field of the title's, whose default is the
@@ -90,6 +110,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::ScreenEffect(_) => Some("on"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
@@ -112,6 +133,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::ScreenEffect(_)
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Language
@@ -365,6 +387,8 @@ pub const SETTINGS: &[Setting] = &[
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
             c("performance", 0.5),
+            c("0.45", 0.45),
+            c("0.4", 0.4),
             c("ultra performance", 1.0 / 3.0),
         ],
         when: When::Reset,
@@ -475,6 +499,56 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        about: "Experimental. Off: no depth-of-field blur, everything stays in focus.",
+        target: Target::ScreenEffect(ScreenEffect::DepthOfField),
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it once, at start"),
+        env: Some("LARP_DEPTH_OF_FIELD"),
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "Experimental. Off: the corners of the picture are not darkened (the final pass runs a little slower).",
+        target: Target::ScreenEffect(ScreenEffect::Vignette),
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it once, at start"),
+        env: Some("LARP_VIGNETTE"),
+    },
+    Setting {
+        key: "aim_vignette",
+        page: Page::Picture,
+        label: "Aim and speed vignette",
+        about: "Experimental, game build 1.0.2.1 only. Off: no dark vignette when aiming or moving fast; the exposure then stays as it is too.",
+        target: Target::ScreenEffect(ScreenEffect::AimVignette),
+        choices: SWITCH,
+        when: When::Start("the title's code is patched for it once, before it runs"),
+        env: Some("LARP_AIM_VIGNETTE"),
+    },
+    Setting {
+        key: "dark_edges",
+        page: Page::Picture,
+        label: "Dark screen edges",
+        about: "Experimental, partial: if square blocks show, turn it back on. Off: the top, bottom and sides are not darkened.",
+        target: Target::ScreenEffect(ScreenEffect::DarkEdges),
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it once, at start"),
+        env: Some("LARP_DARK_EDGES"),
+    },
+    Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "Experimental. Off: skips heat shimmer distortion while keeping sky and atmosphere intact.",
+        target: Target::ScreenEffect(ScreenEffect::HeatHaze),
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it once, at start"),
+        env: Some("LARP_HEAT_HAZE"),
     },
     Setting {
         key: "nvapi_cvv",
@@ -730,6 +804,55 @@ mod renamed_tests {
                 .collect();
             let tail = tail.trim_matches('_');
             assert_eq!(s.key, format!("texture_distance_{tail}"), "{}", s.label);
+        }
+    }
+}
+
+#[cfg(test)]
+mod screen_effect_tests {
+    use super::*;
+
+    fn lines(text: &str, width: usize) -> usize {
+        let mut lines = 1;
+        let mut col = 0;
+        for word in text.split_whitespace() {
+            let w = word.chars().count();
+            if col > 0 && col + 1 + w <= width {
+                col += 1 + w;
+            } else {
+                if col > 0 {
+                    lines += 1;
+                }
+                col = w;
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn every_key_is_in_the_table_once() {
+        for (n, s) in SETTINGS.iter().enumerate() {
+            assert!(SETTINGS[n + 1..].iter().all(|o| o.key != s.key), "{}", s.key);
+            if let Some(env) = s.env {
+                assert!(SETTINGS[n + 1..].iter().all(|o| o.env != Some(env)), "{env}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_screen_effects_keep_the_titles_look_unless_asked() {
+        let keys = ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"];
+        for key in keys {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert!(matches!(s.target, Target::ScreenEffect(_)), "{key}");
+            assert_eq!(s.page, Page::Picture, "{key}");
+            assert_eq!(s.choices, SWITCH, "{key}");
+            assert_eq!(s.target.layer_default(), Some("on"), "{key}");
+            assert!(!s.target.in_block(), "{key}");
+            assert!(matches!(s.when, When::Start(_)), "{key}");
+            assert_eq!(s.env, Some(format!("LARP_{}", key.to_ascii_uppercase()).as_str()), "{key}");
+            assert!(s.about.starts_with("Experimental"), "{key}");
+            assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
         }
     }
 }

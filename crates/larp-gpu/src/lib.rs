@@ -24,6 +24,8 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod cullfirst;
+mod drivercache;
 mod pix;
 mod made;
 mod heaps;
@@ -219,3 +221,10 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+pub(crate) fn enabled_by_default(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|value| {
+        let value = value.trim();
+        value == "0" || value.eq_ignore_ascii_case("off")
+    })
+}

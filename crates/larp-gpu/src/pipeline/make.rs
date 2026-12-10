@@ -652,35 +652,39 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        match budgeted_wait(
-            p.lasting(),
-            p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
-            pipeline_wait_budget(),
-            quad_variant_waits(),
-        ) {
-            BudgetedWait::SkipQuadVariant => {
-                // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
-                // back to the already-compiled `base` pipeline while workers compile
-                // this variant in the background. Spend 0 ms of the frame's wait
-                // budget so normal pipelines keep the full budget.
-            }
-            BudgetedWait::Wait(budget) => {
-                wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+        if p.shaders.iter().any(|shader| shader.cull) {
+            wait_for(p, frame);
+        } else {
+            match budgeted_wait(
+                p.lasting(),
+                p.base.is_some(),
+                p.dropped_once.load(Ordering::Relaxed),
+                pipeline_wait_budget(),
+                quad_variant_waits(),
+            ) {
+                BudgetedWait::SkipQuadVariant => {
+                    // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
+                    // back to the already-compiled `base` pipeline while workers compile
+                    // this variant in the background. Spend 0 ms of the frame's wait
+                    // budget so normal pipelines keep the full budget.
                 }
-            }
-            BudgetedWait::DefaultPath => {
-                if waits_for_all() {
-                    wait_for(p, frame);
-                } else {
-                    wait(p, frame);
-                    if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                        wait_lasting(p, frame);
+                BudgetedWait::Wait(budget) => {
+                    wait_budgeted(p, frame, budget);
+                    if p.made.get().is_none() {
+                        // This pipeline has now lost a draw to the budget once;
+                        // the next ask waits in full (below), so an unknown
+                        // one-time draw can only be lost once, never forever.
+                        p.dropped_once.store(true, Ordering::Relaxed);
+                    }
+                }
+                BudgetedWait::DefaultPath => {
+                    if waits_for_all() {
+                        wait_for(p, frame);
+                    } else {
+                        wait(p, frame);
+                        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                            wait_lasting(p, frame);
+                        }
                     }
                 }
             }
@@ -1990,6 +1994,35 @@ fn next(worker: usize) -> Arc<Pending> {
     }
 }
 
+/// Whether the workers only the hold has ([`hold_workers_for`]) work now:
+/// while the title is held at its menu, and while it stands on its loading
+/// screen until its second batch is made ([`wait_until_all_made`]); it
+/// draws nothing then either. In play they wait aside.
+fn extra_wanted() -> bool {
+    holding_input() || AT_PHASES.load(Ordering::Relaxed)
+}
+
+/// [`next`] for one of those workers: `None` as soon as they are no longer
+/// wanted ([`extra_wanted`]), so that none takes a pipeline in play.
+fn next_extra(worker: usize) -> Option<Arc<Pending>> {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if !extra_wanted() {
+            queue.done(worker);
+            drop(queue);
+            AVAILABLE.notify_one();
+            return None;
+        }
+        if let Some(p) = queue.pop(worker) {
+            return Some(p);
+        }
+        queue = AVAILABLE
+            .wait_timeout(queue, Duration::from_millis(100))
+            .map(|(q, _)| q)
+            .unwrap_or_else(|e| e.into_inner().0);
+    }
+}
+
 /// How many workers make pipelines: three quarters of the logical
 /// processors, 2 to 24. A worker is busy for the whole of a compile (the
 /// driver's compiler runs on the calling thread), and the whole set is
@@ -2005,28 +2038,36 @@ fn next(worker: usize) -> Arc<Pending> {
 ///
 /// Fewer on a PC with less memory ([`default_workers_for`]), and more
 /// while the title is held at its menu ([`hold_workers_for`]): the second
-/// count, of which those past the first leave when the hold ends.
+/// count, of which those past the first wait aside when the hold ends and
+/// work again while the title waits for its second batch ([`extra_wanted`]).
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
-/// `low`, `medium`, `high`, `max` or a number.
+/// `low`, `medium`, `high`, `max` or a number. `LARP_PRELOAD_THREADS_MENU`
+/// (same values) then sets the count while held alone, never below the
+/// other: many for the first compilation, few in play. Without inline RT,
+/// unset defaults to `2` in-game and `6` (capped by cores/RAM) on menu/loading.
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let default = default_workers_for(logical, ram_gib);
-    let env_val = std::env::var("LARP_PRELOAD_THREADS")
-        .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
-        .ok();
-    let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("low") => Some((logical / 4).max(1)),
-        Some("medium" | "med") => Some((logical / 2).max(2)),
-        Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
-        Some("max" | "full") => Some(logical.clamp(2, 32)),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
-        None => None,
+    let read = |names: &[&str]| -> Option<usize> {
+        let v = names.iter().find_map(|n| std::env::var(n).ok())?;
+        match v.trim().to_ascii_lowercase().as_str() {
+            "low" => Some((logical / 4).max(1)),
+            "medium" | "med" => Some((logical / 2).max(2)),
+            "high" => Some((logical * 3 / 4).clamp(2, 24)),
+            "max" | "full" => Some(logical.clamp(2, 32)),
+            n => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
+        }
     };
-    let (workers, while_held) = match asked {
+    let (workers, while_held) = match read(&["LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU"]) {
         Some(n) => (n, n),
+        None if !larp_shader::emit::host_inline_rt() => {
+            let menu = 6.min(logical).min(memory_cap(ram_gib)).max(2);
+            (2, menu)
+        }
         None => (default, hold_workers_for(logical, ram_gib)),
     };
+    let while_held = read(&["LARP_PRELOAD_THREADS_MENU"]).map_or(while_held, |n| n.max(workers));
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }
@@ -2124,14 +2165,32 @@ fn workers() -> bool {
                         _ => (&spare.0, &spare.1),
                     };
                     let mut raised: Option<bool> = None;
+                    let mut parked = false;
                     loop {
-                        if leaves(i, steady, holding_input()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
+                        // Those only the hold has wait aside in play and come
+                        // back for the second batch ([`extra_wanted`]).
+                        if leaves(i, steady, extra_wanted()) {
+                            if !parked {
+                                parked = true;
+                                QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
+                                WORKERS.fetch_sub(1, Ordering::Relaxed);
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                        if parked {
+                            parked = false;
+                            WORKERS.fetch_add(1, Ordering::Relaxed);
                         }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let p = if i >= steady {
+                            match next_extra(i) {
+                                Some(p) => p,
+                                None => continue,
+                            }
+                        } else {
+                            next(i)
+                        };
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2733,6 +2792,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -2765,6 +2825,7 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),

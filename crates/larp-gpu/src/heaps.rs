@@ -128,10 +128,15 @@ impl Kind {
     }
 }
 
+/// Empty card spare heaps older than this are released under budget pressure.
+const SPARE_IDLE_MS: u64 = 5_000;
+
 struct Heap {
     heap: ID3D12Heap,
     size: u64,
     free: Free,
+    /// When the spare heap became empty (`Kind::Card` only), for idle trim.
+    empty_since: Option<u64>,
 }
 
 impl Heap {
@@ -258,6 +263,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
+            h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
@@ -305,6 +311,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         heap: heap.clone(),
         size,
         free: Free::first_taken(size, len),
+        empty_since: None,
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -334,32 +341,69 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
-        let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
-        h.free.give_back(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        let release = if pool.heaps[heap].as_ref().is_some_and(Heap::empty) {
+        let is_empty = {
+            let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
+            h.free.give_back(at, len);
+            let e = h.empty();
+            if e && kind == Kind::Card as usize {
+                h.empty_since = Some(crate::host::now_ms());
+            }
+            e
+        };
+        let release_heap = if is_empty {
             let keep_spare = if kind == Kind::Card as usize {
                 crate::cardmem::has_card_headroom(HEAP)
             } else {
                 crate::host::host_ram_ok()
             };
-            !keep_spare || other_empty()
+            !keep_spare
+                || pool
+                    .heaps
+                    .iter()
+                    .enumerate()
+                    .any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty))
         } else {
             false
         };
-        if release {
+        if release_heap {
             pool.heaps[heap].take()
         } else {
             None
         }
     };
     // Dropped outside the lock: the host's release of the heap.
+    release_empty(kind, released);
+}
+
+fn release_empty(kind: usize, released: Option<Heap>) {
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+}
+
+fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
+    empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+}
+
+/// Releases a cold, fully empty DEFAULT heap under local memory pressure.
+pub(crate) fn trim_idle_card_spare() {
+    let over_target = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+    if !over_target && crate::cardmem::has_card_headroom(card_heap_bytes()) {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let released = {
+        let mut pools = pools();
+        pools[Kind::Card as usize]
+            .heaps
+            .iter_mut()
+            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
+            .and_then(Option::take)
+    };
+    release_empty(Kind::Card as usize, released);
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -625,5 +669,14 @@ mod tests {
         assert_eq!(most_bytes_for(Kind::Card, CARD_HEAP_LOW_VRAM), 16 << 20);
         assert_eq!(most_bytes_for(Kind::Card, HEAP), MOST);
         assert_eq!(most_bytes_for(Kind::Upload, CARD_HEAP_LOW_VRAM), MOST);
+    }
+
+    #[test]
+    fn trim_requires_a_continuously_empty_spare() {
+        assert!(!spare_idle(None, 20_000));
+        assert!(!spare_idle(Some(1_000), 999));
+        assert!(!spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS - 1));
+        assert!(spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS));
+        assert!(!spare_idle(Some(6_001), 6_001));
     }
 }
