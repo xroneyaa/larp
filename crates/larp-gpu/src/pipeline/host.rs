@@ -687,6 +687,8 @@ fn skip_without_inline_rt(hash: &str, inline_rt: bool) -> bool {
                 | "f607780aa8e502d0"
                 // indirect_light_probes:CS_IrradianceCache_Shade_823aad37_Wrapped
                 | "a53a7977fe762268"
+                // Unbuilt RT helper from pascal-gtx10 (produces white grain / glitchy clothes indoors)
+                | "f22a76fcb967ee59"
                 // CS_RTDistantShadowTrace32_Tiled_d6296256_Wrapped
                 | "a1b20bc47e3c9597"
                 // CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled
@@ -995,7 +997,7 @@ impl HostPipeline {
         // geometry stage writes them (`larp_shader::emit::barycentric_gs`). Triangles only.
         let mut bary_gs = None;
         if rect_gs.is_none()
-            && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            && (g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || g.topology.0 == QUADS)
             && let Some(ps) = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad))
             && larp_shader::emit::reads_emulated_barycentrics(&ps.host.dxil)
         {

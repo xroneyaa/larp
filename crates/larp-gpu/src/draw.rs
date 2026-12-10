@@ -4644,7 +4644,11 @@ impl State {
             Role::Radiance => (&[RADIANCE], RADIANCE_FORMAT),
             Role::Miss => (&[MISS_LIGHT], RADIANCE_FORMAT),
         };
-        let Some((image, of)) = find(ResourceType::Uav, places, &|d| d.Format == format) else {
+        let Some((image, of)) = find(ResourceType::Uav, places, &|d| {
+            d.Format == format
+                || (role == Role::Resolve
+                    && d.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS)
+        }) else {
             once!(?role, program = %p.name, "no stand-in for the indirect light: no image of its format in the program's tables");
             return false;
         };

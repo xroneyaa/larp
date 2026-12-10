@@ -99,7 +99,7 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
     let find = |of: &SigElement, col: u8| {
         inputs.iter().enumerate().find_map(|(id, o)| {
             let same = if of.kind == 0 {
-                o.kind == 0 && o.name == of.name && o.index == of.index
+                o.kind == 0 && o.name.eq_ignore_ascii_case(&of.name) && o.index == of.index
             } else {
                 o.kind == of.kind && o.index == of.index
             };

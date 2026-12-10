@@ -173,11 +173,11 @@ pub(crate) fn depth_read(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=11, b0), DescriptorTable(SRV(t0), UAV(u0)), UAV(u1), UAV(u2)"
-#define CX 64
-#define CY 36
+#define CX 32
+#define CY 18
 #define CELLS (CX * CY)
-#define PX 160
-#define PY 90
+#define PX 80
+#define PY 45
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -204,6 +204,7 @@ RWTexture2D<float3> radiance : register(u0);
 [RootSignature(RS)]
 [numthreads(8, 4, 1)]
 void keep(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= CX || at.y >= CY) return;
     uint w, h;
     radiance.GetDimensions(w, h);
     float3 sum = 0;
@@ -233,6 +234,7 @@ void mean() {
 [RootSignature(RS)]
 [numthreads(8, 4, 1)]
 void place(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= CX || at.y >= CY) return;
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
@@ -243,6 +245,7 @@ void place(uint3 at : SV_DispatchThreadID) {
 [RootSignature(RS)]
 [numthreads(8, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= PX || at.y >= PY) return;
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
@@ -355,7 +358,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
-        const int N = 12;
+        const int N = 6;
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
             float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
@@ -401,6 +404,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // neither is touched.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    if (was.g > 2.0 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+    if (was.r < 0.3 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -412,9 +417,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
 "#;
 
 /// Bytes of the cells' buffer and of the points'.
-const CELLS: u64 = 64 * 36;
+const CELLS: u64 = 32 * 18;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
-const POINT_BYTES: u64 = 160 * 90 * 48;
+const POINT_BYTES: u64 = 80 * 45 * 48;
 /// View pairs (depth, image) the pass cycles through in its heap: far more
 /// than the dispatches of the frames in flight.
 const PAIRS: u32 = 256;
@@ -578,7 +583,7 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
         },
     };
     let image_view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: of.Format,
+        Format: if of.Format == DXGI_FORMAT_R32_TYPELESS { DXGI_FORMAT_R32_UINT } else { of.Format },
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         ..Default::default()
     };
@@ -624,14 +629,14 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
+                run(&pass.keep, 4, 5, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(&pass.place, 4, 5, 1);
+                    run(&pass.gather, 10, 23, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.raise, of.Width.div_ceil(8) as u32, of.Height.div_ceil(8), 1);
@@ -641,8 +646,8 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
                 // the depth read is this frame's); gathered here only until
                 // the resolve has gathered them once.
                 if !GATHERED.load(Ordering::Relaxed) {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(&pass.place, 4, 5, 1);
+                    run(&pass.gather, 10, 23, 1);
                 }
                 run(&pass.reflect, of.Width.div_ceil(8) as u32, of.Height.div_ceil(8), 1);
             }
