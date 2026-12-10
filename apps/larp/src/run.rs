@@ -196,8 +196,8 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
-            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
+        if uses_custom_sdr_mode(res) {
+            let legacy = if is_ultrawide(res) && larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
@@ -1056,13 +1056,45 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWa
     }
 }
 
+fn is_ultrawide(res: (u32, u32)) -> bool {
+    matches!(res, (3440, 1440) | (5120, 1440))
+}
+
+fn uses_custom_sdr_mode(res: (u32, u32)) -> bool {
+    is_ultrawide(res)
+        || matches!(
+            res,
+            (1600, 900) | (1152, 648) | (1024, 576) | (960, 540) | (848, 480) | (640, 360)
+        )
+}
+
 #[cfg(test)]
 mod quiet_title_watchdog_tests {
-    use super::QuietTitleWatchdog;
+    use super::{QuietTitleWatchdog, is_ultrawide, uses_custom_sdr_mode};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+
+    #[test]
+    fn custom_resolutions_use_sdr_mode_patch() {
+        for res in [
+            (1600, 900),
+            (1152, 648),
+            (1024, 576),
+            (960, 540),
+            (848, 480),
+            (640, 360),
+        ] {
+            assert!(uses_custom_sdr_mode(res), "{res:?}");
+            assert!(!is_ultrawide(res), "{res:?}");
+        }
+        assert!(uses_custom_sdr_mode((3440, 1440)));
+        assert!(is_ultrawide((3440, 1440)));
+        assert!(is_ultrawide((5120, 1440)));
+        assert!(!uses_custom_sdr_mode((1280, 720)));
+        assert!(!uses_custom_sdr_mode((1920, 1080)));
+    }
 
     #[test]
     fn dropping_the_guard_stops_and_joins_its_worker() {

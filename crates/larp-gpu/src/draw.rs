@@ -1673,20 +1673,12 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 static SHADOW_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// `LARP_SKIP_SHADOW_MESH`: the sun's shadow cascades whose mesh draws are
-/// kept (the nearest ones), `None` for all of them (`0`, `off`).
-/// Unset defaults to `Some(2)` when `!host_inline_rt()` (`far`), else `None`.
+/// kept (the nearest ones), `None` for all of them (`0`, `off`, or unset).
 /// `far` (or `1`, `on`) keeps two, `keep=N` keeps N, `all` none. Read once.
 fn far_shadow_keep() -> Option<u32> {
     static KEEP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
         let Ok(raw) = std::env::var("LARP_SKIP_SHADOW_MESH") else {
-            if !larp_shader::emit::host_inline_rt() {
-                tracing::info!(
-                    keep = 2,
-                    "shadows: far sun shadow cascades left out for mesh draws on non-RT card (LARP_SKIP_SHADOW_MESH=0 keeps all)"
-                );
-                return Some(2);
-            }
             return None;
         };
         let v = raw.trim().to_ascii_lowercase();

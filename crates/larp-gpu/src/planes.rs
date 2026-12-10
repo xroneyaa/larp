@@ -418,6 +418,7 @@ pub(crate) fn record(
             MaxDepth: 1.0,
         });
         if blend && !crate::hud_layout::active()
+            && size[0] * 9 > size[1] * 16
             && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {

@@ -210,8 +210,27 @@ fn output_size_alias(text: &str) -> &str {
         "1920x1080"
     } else if t.eq_ignore_ascii_case("936p") {
         "1664x936"
+    } else if t.eq_ignore_ascii_case("900p") {
+        "1600x900"
     } else if t.eq_ignore_ascii_case("720p") {
         "1280x720"
+    } else if t.eq_ignore_ascii_case("648p") {
+        "1152x648"
+    } else if t.eq_ignore_ascii_case("580p")
+        || t.eq_ignore_ascii_case("576p")
+        || t.eq_ignore_ascii_case("1024x580")
+        || t.eq_ignore_ascii_case("1032x580")
+    {
+        "1024x576"
+    } else if t.eq_ignore_ascii_case("540p") {
+        "960x540"
+    } else if t.eq_ignore_ascii_case("480p")
+        || t.eq_ignore_ascii_case("854x480")
+        || t.eq_ignore_ascii_case("856x480")
+    {
+        "848x480"
+    } else if t.eq_ignore_ascii_case("360p") {
+        "640x360"
     } else {
         t
     }
@@ -502,69 +521,45 @@ pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines
 /// reflection ray that misses sees the sky indoors. These keep the title's ray-traced passes to
 /// their least, and its shadow maps, which need no rays, at their best.
 const NO_RT_DEFAULTS: &[(&str, f64)] = &[
+    // Turn off RT-only passes (every ray misses without DXR tier 1.1).
     ("rt_directional_shadows", 0.0),                  // low
     ("rt_local_shadows", 0.0),                        // low
     ("rt_lod_light_shadows", 0.0),                    // off
     ("rt_dynamic_shadows", 0.0),                      // off
-    ("directional_screen_space_shadow_quality", 0.0), // 0
-    ("shadow_soft_shadows", 0.0),                     // low
-    ("directional_shadow_quality", 2.0),              // high (2048; power-of-two avoids NVIDIA mip bug, lighter than ultra)
     ("global_illumination_quality", 0.0),             // low
     ("reflection_quality", 0.0),                      // low
     ("bvh_quality", 0.0),                             // low
+    // Rasterized sun & contact shadows (with PR #710/#4426 fixes and all cascades kept).
+    ("directional_shadow_quality", 2.0),              // high (2048; power-of-two avoids NVIDIA mip bug)
+    ("shadow_soft_shadows", 1.0),                     // medium (smooth penumbras)
+    ("directional_screen_space_shadow_quality", 1.0), // 1 (contact shadows)
+    ("shadow_particle_shadows", 0.0),                 // off
+    ("shadow_long_shadows", 0.0),                     // off
+    // Safe Pascal / 6 GB performance defaults that preserve water, shadows, and character detail:
     ("volumetrics_quality", 0.0),                     // low
     ("volumetrics_lighting_quality", 0.0),            // low
     ("volumetrics_raymarch_resolution_unclamped", 0.0), // off
-    ("water_quality", 0.0),                           // low
-    ("water_lighting_quality", 0.0),                  // low
     ("water_tessellation_quality", 0.0),              // low
     ("water_reflection_ssr", 0.0),                    // off
-    ("subsurface_scatter_quality", 0.0),              // low
     ("tessellation", 0.0),                            // low
     ("tree_tessellation_enabled", 0.0),               // off
     ("ssro_sample_count", 1.0),                       // 1
-    ("shadow_grass_shadows", 0.0),                    // low
-    ("shadow_particle_shadows", 0.0),                 // off
-    ("shadow_long_shadows", 0.0),                     // off
-    // Additional Pascal / 6 GB performance defaults (can be overridden in settings.ini or F10):
     ("heat_haze", 0.0),                               // off
     ("motion_blur", 0.0),                             // off
-    ("draw_scale", 0.5),                              // 50% (cuts CPU draw calls live while keeping slider adjustable)
-    ("lighting_quality", 0.0),                        // low
-    ("local_shadow_quality", 0.0),                    // low
     ("mirror_quality", 0.0),                          // low
     ("particle_quality", 0.0),                        // low
-    ("alpha_transmission", 0.0),                      // low
-    ("decal_quality", 0.0),                           // low
-    ("deepsurface_quality", 0.0),                     // low
     ("fur_display_quality", 0.0),                     // low
     ("hair_gpu_memory_budget", 0.0),                  // low
     ("hair_simulation_quality", 0.0),                 // low
-    ("pom_quality", 0.0),                             // low
-    ("shadow_alpha_shadow_quality", 0.0),             // low
-    ("shadow_alpha_tinted_shadows", 0.0),             // off
-    ("tree_quality", 0.0),                            // low
-    ("imposter_quality", 0.0),                        // low
-    ("vehicle_lod_bias", 0.5),                        // 0.5
     ("vehicle_hd_count", 2.0),                        // 2
-    ("water_reflection_res_x", 256.0),                // 256
-    ("water_reflection_res_y", 128.0),                // 128
-    ("water_simulation_quality", 0.0),                // low
-    ("water_surface_wave_sim_quality", 0.0),          // low
-    ("world_height_shadow_quality", 0.0),             // 0
     ("map_msaa", 0.0),                                // off
     ("vrs_enabled", 0.0),                             // off
-    ("timecycle_quality", 0.0),                       // low
     ("lens_flares_screen_res_div_exponent", 2.0),     // 2
-    ("decoration_texture_shift", 1.0),                // 1
     ("texture_upgrades_a_frame", 2.0),                // 2
     ("texture_streaming_quality", 0.0),               // low
-    ("texture_distance_all", 0.5),                    // 0.5
     ("people_texture_limit", 1.0),                    // medium
-    ("people_props_texture_limit", 0.0),              // low
     ("vehicle_texture_limit", 1.0),                   // medium
     ("weapon_texture_limit", 1.0),                    // medium
-    ("damage_models_enabled", 0.0),                   // off
 ];
 
 /// `ray_tracing = off` in the settings file: run as on a card without inline ray tracing.
@@ -1494,7 +1489,8 @@ pub unsafe fn asking(manager: usize) {
 
 /// Resolves the legacy UI surface size (`+0x63C/+0x640`) for sub-4K outputs.
 /// Only uses a virtual HUD layout when `ultrawide_output` actually installed one;
-/// standard sub-4K Series X/S outputs (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`)
+/// standard 16:9 Series X/S outputs (`2560x1440`, `1920x1080`, `1664x936`, `1600x900`,
+/// `1280x720`, `1152x648`, `1024x576`, `960x540`, `848x480`, `640x360`)
 /// use `(3840, 2160)` to match the patched UI memory pool.
 fn legacy_ui_size(active_virtual: Option<(u32, u32)>) -> (u32, u32) {
     active_virtual.unwrap_or((3840, 2160))
@@ -1534,7 +1530,16 @@ mod tests {
         assert_eq!(parsed_dims("1440p"), Some((2560, 1440)));
         assert_eq!(parsed_dims("1080P"), Some((1920, 1080)));
         assert_eq!(parsed_dims("936p"), Some((1664, 936)));
+        assert_eq!(parsed_dims("900p"), Some((1600, 900)));
         assert_eq!(parsed_dims("720p"), Some((1280, 720)));
+        assert_eq!(parsed_dims("648p"), Some((1152, 648)));
+        assert_eq!(parsed_dims("580p"), Some((1024, 576)));
+        assert_eq!(parsed_dims("576p"), Some((1024, 576)));
+        assert_eq!(parsed_dims("1024x580"), Some((1024, 576)));
+        assert_eq!(parsed_dims("540p"), Some((960, 540)));
+        assert_eq!(parsed_dims("480p"), Some((848, 480)));
+        assert_eq!(parsed_dims("854x480"), Some((848, 480)));
+        assert_eq!(parsed_dims("360p"), Some((640, 360)));
         assert_eq!(parsed_dims("4k"), Some((3840, 2160)));
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));

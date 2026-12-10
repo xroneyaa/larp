@@ -43,7 +43,17 @@ mod tests {
     fn menus_gameplay_and_hud_toggles_do_not_resize_an_explicit_output() {
         let hd = (1920, 1080);
         let uhd = (3840, 2160);
-        for output in [hd, (2560, 1440), uhd] {
+        for output in [
+            (640, 360),
+            (848, 480),
+            (960, 540),
+            (1024, 576),
+            (1152, 648),
+            (1600, 900),
+            hd,
+            (2560, 1440),
+            uhd,
+        ] {
             for (scene, planes) in [(uhd, &[][..]), (hd, &[uhd][..]), (hd, &[][..])] {
                 assert_eq!(resolve(Some(output), None, scene, planes.iter().copied()), output);
             }
