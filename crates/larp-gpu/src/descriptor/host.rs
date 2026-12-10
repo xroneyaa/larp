@@ -4103,14 +4103,35 @@ pub(crate) mod texture_check {
 /// and returns its `'static` reference for [`HostHeap::keep_shown`].
 /// Everything else — including `TEXTURE2D_ARRAY`, where a 1-slice stand-in
 /// cannot satisfy slices `>= 1` — falls back to [`null_for`].
+fn neutral_format_ok(format: u32) -> bool {
+    matches!(
+        DXGI_FORMAT(format as i32),
+        DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | DXGI_FORMAT_BC1_UNORM
+            | DXGI_FORMAT_BC1_UNORM_SRGB
+            | DXGI_FORMAT_BC2_UNORM
+            | DXGI_FORMAT_BC2_UNORM_SRGB
+            | DXGI_FORMAT_BC3_UNORM
+            | DXGI_FORMAT_BC3_UNORM_SRGB
+            | DXGI_FORMAT_BC5_UNORM
+            | DXGI_FORMAT_BC7_UNORM
+            | DXGI_FORMAT_BC7_UNORM_SRGB
+    )
+}
+
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static ID3D12Resource> {
     const TEXTURE2D: u32 = 4;
-    let is_2d = match view {
-        View::Shader(_, Some(desc)) => desc[1] == TEXTURE2D,
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1] == TEXTURE2D,
+    let is_neutral_2d = match view {
+        View::Shader(_, Some(desc)) => desc[1] == TEXTURE2D && neutral_format_ok(desc[0]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            desc[1] == TEXTURE2D && neutral_format_ok(desc[0])
+        }
         _ => false,
     };
-    if !is_2d {
+    if !is_neutral_2d {
         null_for(view, at);
         return None;
     }
@@ -5599,6 +5620,25 @@ mod tests {
 
         let array_2d = View::Shader(0, Some([28, 5, 0, 0, 0, 0, 0, 0, 0, 0]));
         assert!(neutral_for(&array_2d, slot1).is_none(), "2D array SRV must keep null fallback");
+
+        for fmt in [
+            DXGI_FORMAT_BC3_UNORM.0 as u32,
+            DXGI_FORMAT_BC5_UNORM.0 as u32,
+            DXGI_FORMAT_BC7_UNORM.0 as u32,
+            DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32,
+        ] {
+            let v = View::Shader(0, Some([fmt, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+            assert!(neutral_for(&v, start).is_some(), "color/normal 2D format {fmt} should use neutral stand-in");
+        }
+        for fmt in [
+            DXGI_FORMAT_R32_FLOAT.0 as u32,
+            DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32,
+            DXGI_FORMAT_R11G11B10_FLOAT.0 as u32,
+            DXGI_FORMAT_R8_UNORM.0 as u32,
+        ] {
+            let v = View::Shader(0, Some([fmt, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+            assert!(neutral_for(&v, slot1).is_none(), "mask/float format {fmt} must keep null fallback");
+        }
     }
 
     /// Transitions `tex` from `NEUTRAL_SHADER_READ` to `COPY_SOURCE` and reads

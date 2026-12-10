@@ -173,11 +173,11 @@ pub(crate) fn depth_read(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=11, b0), DescriptorTable(SRV(t0), UAV(u0)), UAV(u1), UAV(u2)"
-#define CX 32
-#define CY 18
+#define CX 48
+#define CY 27
 #define CELLS (CX * CY)
-#define PX 80
-#define PY 45
+#define PX 120
+#define PY 68
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -358,7 +358,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
-        const int N = 6;
+        const int N = 8;
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
             float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
@@ -417,9 +417,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
 "#;
 
 /// Bytes of the cells' buffer and of the points'.
-const CELLS: u64 = 32 * 18;
+const CELLS: u64 = 48 * 27;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
-const POINT_BYTES: u64 = 80 * 45 * 48;
+const POINT_BYTES: u64 = 120 * 68 * 48;
 /// View pairs (depth, image) the pass cycles through in its heap: far more
 /// than the dispatches of the frames in flight.
 const PAIRS: u32 = 256;
@@ -629,14 +629,14 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 4, 5, 1);
+                run(&pass.keep, 6, 7, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 4, 5, 1);
-                    run(&pass.gather, 10, 23, 1);
+                    run(&pass.place, 6, 7, 1);
+                    run(&pass.gather, 15, 34, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.raise, of.Width.div_ceil(8) as u32, of.Height.div_ceil(8), 1);
@@ -646,8 +646,8 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
                 // the depth read is this frame's); gathered here only until
                 // the resolve has gathered them once.
                 if !GATHERED.load(Ordering::Relaxed) {
-                    run(&pass.place, 4, 5, 1);
-                    run(&pass.gather, 10, 23, 1);
+                    run(&pass.place, 6, 7, 1);
+                    run(&pass.gather, 15, 34, 1);
                 }
                 run(&pass.reflect, of.Width.div_ceil(8) as u32, of.Height.div_ceil(8), 1);
             }
