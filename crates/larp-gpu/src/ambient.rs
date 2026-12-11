@@ -678,9 +678,15 @@ fn pass() -> Option<&'static Pass> {
     .as_ref()
 }
 
-#[cfg(test)]
+/// Completes prior reads as well as writes before the shared cells/points are
+/// reused by another ambient role or frame. An image-only barrier cannot order
+/// a previous raise/reflect/air read against the next keep/place/gather write.
+fn ambient_entry_barrier() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }
+}
+
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+    let barrier = ambient_entry_barrier();
     // SAFETY: an open list; the barrier names no resource.
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
@@ -851,7 +857,7 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
     unsafe {
         host.device.CreateShaderResourceView(depth, Some(&depth_view), cpu(0));
         host.device.CreateUnorderedAccessView(image, None::<&ID3D12Resource>, Some(&image_view), cpu(1));
-        buf_uav_barrier(l, image);
+        uav_barrier(l);
         bind_roots(l, pass, &words, table);
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
@@ -898,6 +904,15 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambient_entry_orders_shared_buffers_not_just_the_output() {
+        let barrier = ambient_entry_barrier();
+        assert_eq!(barrier.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        // SAFETY: the helper initializes the UAV union with a null resource,
+        // which orders every UAV, including the persistent cells and points.
+        assert!(unsafe { &barrier.Anonymous.UAV.pResource }.is_none());
+    }
 
     #[test]
     fn settings() {
@@ -1122,7 +1137,9 @@ mod tests {
                 D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(2 * slot * pass.step) }
             };
 
-            // 1. Role::Radiance -> keep + mean
+            // 1. Role::Radiance -> keep + mean. Use the production entry
+            // barrier; per-output barriers alone do not order shared buffers.
+            uav_barrier(&list);
             let t0 = record_pair(0, None, DXGI_FORMAT_R32_FLOAT, &rad, RADIANCE_FORMAT, None);
             bind_roots(&list, &pass, &words, t0);
             list.SetPipelineState(&pass.keep);
@@ -1133,6 +1150,7 @@ mod tests {
             buf_uav_barrier(&list, &pass.cells);
 
             // 2. Role::Resolve -> place + gather + raise
+            uav_barrier(&list);
             words[10] = 0;
             let t1 = record_pair(1, Some(&depth), DXGI_FORMAT_R32_FLOAT, &light, LIGHT_FORMAT, None);
             bind_roots(&list, &pass, &words, t1);
@@ -1144,9 +1162,10 @@ mod tests {
             buf_uav_barrier(&list, &pass.points);
             list.SetPipelineState(&pass.raise);
             list.Dispatch(8, 8, 1);
-            uav_barrier(&list);
+            buf_uav_barrier(&list, &light);
 
             // 3. Role::Miss -> reflect_light (with depth & depth-free MISS_ALPHA fill)
+            uav_barrier(&list);
             let t2 = record_pair(2, Some(&depth), DXGI_FORMAT_R32_FLOAT, &rad, RADIANCE_FORMAT, None);
             bind_roots(&list, &pass, &words, t2);
             list.SetPipelineState(&pass.reflect);
@@ -1175,6 +1194,29 @@ mod tests {
             list.SetPipelineState(&pass.air);
             list.Dispatch(2, 2, 4);
             uav_barrier(&list);
+
+            // A later frame reuses cells/points on the same list. Match the
+            // production entry fence before changing the preceding readers' data.
+            uav_barrier(&list);
+            words[10] = 0;
+            bind_roots(&list, &pass, &words, t0);
+            list.SetPipelineState(&pass.keep);
+            list.Dispatch(4, 5, 1);
+            buf_uav_barrier(&list, &pass.cells);
+            list.SetPipelineState(&pass.mean);
+            list.Dispatch(1, 1, 1);
+            buf_uav_barrier(&list, &pass.cells);
+            uav_barrier(&list);
+            bind_roots(&list, &pass, &words, t1);
+            list.SetPipelineState(&pass.place);
+            list.Dispatch(4, 5, 1);
+            buf_uav_barrier(&list, &pass.cells);
+            list.SetPipelineState(&pass.gather);
+            list.Dispatch(12, 7, 1);
+            buf_uav_barrier(&list, &pass.points);
+            list.SetPipelineState(&pass.raise);
+            list.Dispatch(8, 8, 1);
+            buf_uav_barrier(&list, &light);
 
             list.Close().expect("Close");
             queue.ExecuteCommandLists(&[Some(list.cast().expect("ID3D12CommandList"))]);
