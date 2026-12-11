@@ -222,8 +222,7 @@ pub(crate) fn depth_read(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 const SOURCE: &str = r#"
-// Depth SRV is VOLATILE: keep/mean/air/reflect do not bind a real depth SRV.
-#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0), UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 32
 #define CY 18
 #define CELLS (CX * CY)
@@ -291,9 +290,12 @@ void mean(uint tid : SV_GroupIndex) {
     if (tid == 0) {
         float4 was = cells[CELLS];
         float3 now = (gs_mean[0] + gs_mean[1]) / CELLS;
-        float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
-        bool jumped = jump > 0.0 && max(a / b, b / a) > jump;
-        float3 next = first != 0u ? now : (was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now);
+        float3 next = now;
+        if (first == 0u && was.a > 0.0 && !any(isnan(was.rgb)) && !any(isinf(was.rgb))) {
+            float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
+            bool jumped = jump > 0.0 && max(a / b, b / a) > jump;
+            next = lerp(was.rgb, now, jumped ? 1.0 : follow);
+        }
         cells[CELLS] = float4(next, 1.0);
     }
 }
@@ -372,13 +374,13 @@ bool is_probe_garbage(float3 c) {
 #endif
 
 #ifdef AIR
-RWTexture3D<float3> scattered : register(u0);
+RWTexture3D<float4> scattered : register(u0);
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
-    if (at.x >= w || at.y >= h || at.z >= d) return;
+    if (w == 0 || h == 0 || d == 0 || at.x >= w || at.y >= h || at.z >= d) return;
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
@@ -387,18 +389,19 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float local_luma = dot(seen_there, LUMA);
     float base_luma = lerp(min(room_luma, local_luma), local_luma, far);
     float cap = air * base_luma;
-    float3 c = scattered[at];
+    float4 orig = scattered[at];
+    float3 c = orig.rgb;
     if (any(isnan(c)) || any(isinf(c))) {
-        scattered[at] = 0.0;
+        scattered[at] = float4(0.0, 0.0, 0.0, orig.a);
         return;
     }
     c = max(c, 0.0);
     if (is_probe_garbage(c)) {
-        scattered[at] = 0.0;
+        scattered[at] = float4(0.0, 0.0, 0.0, orig.a);
         return;
     }
     float has = dot(c, LUMA);
-    if (has > cap && has > 1e-6) scattered[at] = c * (cap / has);
+    if (has > cap && has > 1e-6) scattered[at] = float4(c * (cap / has), orig.a);
 }
 #endif
 
@@ -680,6 +683,23 @@ static FIRST_MEAN: AtomicBool = AtomicBool::new(true);
 /// and air take them from then on instead of gathering them again.
 static GATHERED: AtomicBool = AtomicBool::new(false);
 
+unsafe fn bind_roots(
+    l: &ID3D12GraphicsCommandList,
+    pass: &Pass,
+    words: &[u32; 13],
+    table: D3D12_GPU_DESCRIPTOR_HANDLE,
+) {
+    // SAFETY: caller ensures `l` is an open list and `pass` resources/heap stay alive.
+    unsafe {
+        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, table);
+        l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
+    }
+}
+
 /// After the title's program of that role, in `list`: `image` is the image
 /// it just wrote (in the unordered-access state), `depth` the scene's depth
 /// it read ([`Role::Resolve`], [`Role::Miss`]; readable by compute). Sets the list's view
@@ -791,12 +811,7 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
         host.device.CreateShaderResourceView(depth, Some(&depth_view), cpu(0));
         host.device.CreateUnorderedAccessView(image, None::<&ID3D12Resource>, Some(&image_view), cpu(1));
         uav_barrier(l);
-        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, table);
-        l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
+        bind_roots(l, pass, &words, table);
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
@@ -905,5 +920,216 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes)).expect("the passes");
+    }
+
+    /// Dispatches every ambient compute pass on the live D3D12 host device to catch
+    /// root-signature, descriptor-table, or UAV format mismatches (`DXGI_ERROR_DEVICE_REMOVED`).
+    #[test]
+    fn the_passes_execute_without_device_removal() {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+
+        let Some(host) = host() else {
+            return;
+        };
+        let device = &host.device;
+        let pass = make(device, |bytes| host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes))
+            .expect("ambient passes");
+
+        let make_tex = |dim: D3D12_RESOURCE_DIMENSION,
+                        w: u64,
+                        h: u32,
+                        d: u16,
+                        format: DXGI_FORMAT,
+                        flags: D3D12_RESOURCE_FLAGS,
+                        state: D3D12_RESOURCE_STATES|
+         -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: dim,
+                Width: w,
+                Height: h,
+                DepthOrArraySize: d,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: valid default-heap resource creation for hardware test.
+            unsafe {
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
+                    .expect("CreateCommittedResource failed");
+            }
+            out.expect("resource")
+        };
+
+        let depth = make_tex(
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            64,
+            64,
+            1,
+            DXGI_FORMAT_R32_FLOAT,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        let rad = make_tex(
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            64,
+            64,
+            1,
+            RADIANCE_FORMAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let light = make_tex(
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            64,
+            64,
+            1,
+            LIGHT_FORMAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let air11 = make_tex(
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            16,
+            16,
+            8,
+            AIR_FORMAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let air16 = make_tex(
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            16,
+            16,
+            8,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+
+        let mut words = [0u32; 13];
+        for (to, v) in words.iter_mut().zip([SHARE, 0.0, 1.0, 0.6, 0.1, 0.45]) {
+            *to = v.to_bits();
+        }
+        words[6] = 64;
+        words[7] = 64;
+        words[8] = 0.04f32.to_bits();
+        words[9] = 4.0f32.to_bits();
+        words[10] = 1;
+        words[11] = AIR_DEFAULT.to_bits();
+        words[12] = 3.0f32.to_bits();
+
+        // SAFETY: self-contained command queue, allocator, list, and fence on `host.device`.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("CreateCommandList");
+
+            let record_pair = |slot: u32,
+                               srv_res: Option<&ID3D12Resource>,
+                               srv_fmt: DXGI_FORMAT,
+                               uav_res: &ID3D12Resource,
+                               uav_fmt: DXGI_FORMAT,
+                               depth_3d: Option<u16>|
+             -> D3D12_GPU_DESCRIPTOR_HANDLE {
+                let cpu0 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (2 * slot * pass.step) as usize };
+                let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((2 * slot + 1) * pass.step) as usize };
+                let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: srv_fmt,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                    },
+                };
+                let uav = match depth_3d {
+                    Some(d) => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: uav_fmt,
+                        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture3D: D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: u32::from(d) },
+                        },
+                    },
+                    None => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: uav_fmt,
+                        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    },
+                };
+                device.CreateShaderResourceView(srv_res, Some(&srv), cpu0);
+                device.CreateUnorderedAccessView(uav_res, None::<&ID3D12Resource>, Some(&uav), cpu1);
+                D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(2 * slot * pass.step) }
+            };
+
+            // 1. Role::Radiance -> keep + mean
+            let t0 = record_pair(0, None, DXGI_FORMAT_R32_FLOAT, &rad, RADIANCE_FORMAT, None);
+            bind_roots(&list, &pass, &words, t0);
+            list.SetPipelineState(&pass.keep);
+            list.Dispatch(4, 5, 1);
+            buf_uav_barrier(&list, &pass.cells);
+            list.SetPipelineState(&pass.mean);
+            list.Dispatch(1, 1, 1);
+            buf_uav_barrier(&list, &pass.cells);
+
+            // 2. Role::Resolve -> place + gather + raise
+            words[10] = 0;
+            let t1 = record_pair(1, Some(&depth), DXGI_FORMAT_R32_FLOAT, &light, LIGHT_FORMAT, None);
+            bind_roots(&list, &pass, &words, t1);
+            list.SetPipelineState(&pass.place);
+            list.Dispatch(4, 5, 1);
+            buf_uav_barrier(&list, &pass.cells);
+            list.SetPipelineState(&pass.gather);
+            list.Dispatch(12, 7, 1);
+            buf_uav_barrier(&list, &pass.points);
+            list.SetPipelineState(&pass.raise);
+            list.Dispatch(8, 8, 1);
+            uav_barrier(&list);
+
+            // 3. Role::Miss -> reflect_light
+            let t2 = record_pair(2, Some(&depth), DXGI_FORMAT_R32_FLOAT, &rad, RADIANCE_FORMAT, None);
+            bind_roots(&list, &pass, &words, t2);
+            list.SetPipelineState(&pass.reflect);
+            list.Dispatch(8, 8, 1);
+            uav_barrier(&list);
+
+            // 4. Role::Air -> clear_air (R11G11B10_FLOAT & R16G16B16A16_FLOAT)
+            let t3 = record_pair(3, None, DXGI_FORMAT_R32_FLOAT, &air11, AIR_FORMAT, Some(8));
+            bind_roots(&list, &pass, &words, t3);
+            list.SetPipelineState(&pass.air);
+            list.Dispatch(2, 2, 4);
+            uav_barrier(&list);
+
+            let t4 = record_pair(4, None, DXGI_FORMAT_R32_FLOAT, &air16, DXGI_FORMAT_R16G16B16A16_FLOAT, Some(8));
+            bind_roots(&list, &pass, &words, t4);
+            list.SetPipelineState(&pass.air);
+            list.Dispatch(2, 2, 4);
+            uav_barrier(&list);
+
+            list.Close().expect("Close");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("ID3D12CommandList"))]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let event = CreateEventW(None, false, false, None).expect("CreateEventW");
+            queue.Signal(&fence, 1).expect("Signal");
+            fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
+            WaitForSingleObject(event, INFINITE);
+            let _ = CloseHandle(event);
+
+            device.GetDeviceRemovedReason().expect("D3D12 device removed during ambient passes");
+        }
     }
 }
