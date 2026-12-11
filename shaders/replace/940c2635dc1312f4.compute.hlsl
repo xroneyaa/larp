@@ -321,7 +321,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             if (any(sssRGB > 0.0f))
             {
                 float3 p36 = asfloat(sssBuf.Load3(raw_off(sssBase, profOff + 36u)));
-                float d = lerp(p36.y, p36.z, exp2(p36.x * log2(1.0f - sssThick)));
+                float d = lerp(p36.y, p36.z, exp2(p36.x * log2(max(1.0f - sssThick, 1e-6f))));
                 float3 e = exp2((-0.48089835f * d) / max(9.99999975e-05f, sssRGB));
                 transTint = (0.25f * e * mad(e, e, 3.0f)) * THREE_BY_PI;
             }
@@ -540,7 +540,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float invBnW   = 1.0f / (1.0f + wR + wL + wD + wU);
     float3 bnAvg   = (bnC + wR * bnR + wL * bnL + wD * bnD + wU * bnU) * invBnW;
     float bnLenAvg = (length(bnC) + wR * length(bnR) + wL * length(bnL) + wD * length(bnD) + wU * length(bnU)) * invBnW;
-    float3 bentVec = normalize(bnAvg) * bnLenAvg;
+    float bnAvgL2  = dot(bnAvg, bnAvg);
+    float3 bentVec = (bnAvgL2 > 1e-12f ? bnAvg * rsqrt(bnAvgL2) : N) * bnLenAvg;
     float  bentLen = length(bentVec);
 
     float4 cbMain224 = asfloat(cbMain.Load4(min(cbMainBase + 224u, RAW_MAX_OFFSET)));
@@ -552,7 +553,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float camScale = asfloat(cbCam.Load(min(cbCamBase + 84u, RAW_MAX_OFFSET))); // +80 .y
         float distT    = saturate(0.0500000007f * camScale * cam68.y * invLinearZ);
         float pExp     = lerp(cbMain224.x, select(isFoliage, cbMain224.y, bentPowDefault), distT);
-        aoFinal        = exp2(pExp * log2(bentLen));
+        aoFinal        = exp2(pExp * log2(max(bentLen, 1e-6f)));
 
         float aoWeight = asfloat(cbMain.Load(min(cbMainBase + 220u, RAW_MAX_OFFSET))); // +208 .w
         if (hasTrans)
@@ -564,8 +565,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         coneCos       = saturate(1.0f - aoBlend);
         if (aoBlend > 0.0f)
         {
-            float3 bentUnit = bentVec / aoFinal;
-            shDir = normalize(lerp(bentUnit, N, aoBlend));
+            float3 bentUnit = bentVec / max(bentLen, 1e-6f);
+            float3 lerpDir  = lerp(bentUnit, N, aoBlend);
+            float  lerpL2   = dot(lerpDir, lerpDir);
+            shDir = lerpL2 > 1e-12f ? lerpDir * rsqrt(lerpL2) : N;
         }
     }
 
@@ -699,7 +702,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float4 skyUVXform = asfloat(cbTile.Load4(min(cbTileBase + 2224u, RAW_MAX_OFFSET)));
         float3 envSkyTint = asfloat(envBuf.Load3(raw_off(envBase, 1276u)));
 
-        float hTerm  = exp2(skyExp * log2(saturate(mad(worldPos.z, cbMain432.x, cbMain432.y))));
+        float hTerm  = exp2(skyExp * log2(max(saturate(mad(worldPos.z, cbMain432.x, cbMain432.y)), 1e-6f)));
         float skyLod = skyLodMax * saturate(1.0f - hTerm);
         float2 skyUV = mad(skyUVXform.zw, worldPos.xy, skyUVXform.xy);
 
@@ -725,6 +728,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
 
     float3 diffFinal = (diffIrr * hfTint) * expCur.y;
+    if (any(isnan(diffFinal)) || any(isinf(diffFinal))) diffFinal = 0.0f;
     if (packFlag != 0u)
     {
         RWTexture2D<float4> outDiffP = ResourceDescriptorHeap[min(tab1_448.y, NULL_SLOT)];
@@ -741,7 +745,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     Buffer<float4> probeAgeBuf = ResourceDescriptorHeap[min(tab0_1472.x, NULL_SLOT)];
     uint  ageByte = asuint(probeAgeBuf[probeMetaIdx].y);
     float agePow  = asfloat(cbMain.Load(min(cbMainBase + 128u, RAW_MAX_OFFSET)));
-    float ageVal  = exp2(agePow * log2(mad(-0.00392156886f, (float)ageByte, 1.0f)));
+    float ageVal  = exp2(agePow * log2(max(mad(-0.00392156886f, (float)ageByte, 1.0f), 1e-6f)));
 
     float bentDotN = saturate(1.17647052f * dot(shDir * bentLen, N));
     uint  metaWord = select(noProbeFound, 128u, 0u) | ((uint)(7.0f * bentDotN) << 4u) | (uint)(15.0f * ageVal);
@@ -817,7 +821,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             poly = mad(poly, t, 0.636226535f);
             float phi = select(ax < ay, mad(-poly, t, 0.999995947f), mad(poly, t, 4.06758545e-06f));
 
-            float r  = sqrt(1.0f - abs(lz));
+            float r  = sqrt(max(0.0f, 1.0f - abs(lz)));
             float v  = r * phi;
             float u  = mad(r, -phi, r);
             float eu = asfloat(asuint(select(lz < 0.0f, 1.0f - v, u)) ^ (asuint(lx) & 0x80000000u));
@@ -848,13 +852,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     ? asfloat(cbMain.Load2(min(cbMainBase + 240u, RAW_MAX_OFFSET)))
                     : cbMain224.zw;
                 float aoExp   = max(specAo.x, specAo.y * (th * th));
-                float aoScale = exp2(log2(saturate(bentDotN)) * aoExp);
-                outSpec1Tex[pix] = float4(specRGB * aoScale, 0.0f);
+                float aoScale = exp2(log2(max(saturate(bentDotN), 1e-6f)) * aoExp);
+                float3 specOut = specRGB * aoScale;
+                if (any(isnan(specOut)) || any(isinf(specOut))) specOut = 0.0f;
+                outSpec1Tex[pix] = float4(specOut, 0.0f);
             }
             else
             {
                 RWTexture2D<float4> outSpec2Tex = ResourceDescriptorHeap[min(tab1_320.w, NULL_SLOT)];
-                outSpec2Tex[pix] = float4(specRGB, 0.0f);
+                float3 specOut2 = specRGB;
+                if (any(isnan(specOut2)) || any(isinf(specOut2))) specOut2 = 0.0f;
+                outSpec2Tex[pix] = float4(specOut2, 0.0f);
             }
         }
     }

@@ -537,7 +537,7 @@ const NO_RT_DEFAULTS: &[(&str, f64)] = &[
     ("shadow_soft_shadows", 0.0),                     // low (fixes blocky 16x16 wall/building shadow tiles + boosts FPS)
     ("directional_screen_space_shadow_quality", 0.0), // 0 (off; fast crease AO handles contact shadows)
     ("world_height_shadow_quality", 0.0),             // 0 (off)
-    ("local_shadow_quality", 0.0),                    // low (headlights/lamps keep shadows at low cost)
+    ("local_shadow_quality", 1.0),                    // medium (better indoor lamp shadows now that 2D atlases are never skipped)
     ("shadow_alpha_shadow_quality", 0.0),             // low
     ("shadow_alpha_tinted_shadows", 0.0),             // off
     ("shadow_grass_shadows", 0.0),                    // off
@@ -586,6 +586,8 @@ const NO_RT_DEFAULTS: &[(&str, f64)] = &[
     ("people_texture_limit", 1.0),                    // medium
     ("vehicle_texture_limit", 1.0),                   // medium
     ("weapon_texture_limit", 1.0),                    // medium
+    ("async_compute_enabled", 0.0),                   // off (Pascal lacks concurrent async compute; avoids cross-queue stalls)
+    ("decoration_texture_shift", 1.0),                // 1 (halves 2048^2 decoration bake targets -> 4x less VRAM/ROP cost on 6 GB)
 ];
 
 /// `ray_tracing = off` in the settings file: run as on a card without inline ray tracing.

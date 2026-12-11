@@ -235,14 +235,14 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
-    parsed.map_or(all, |n| n & all)
+    parsed.map_or(bitcode::opt::ALL, |n| n & all)
 }
 
 #[cfg(test)]
 #[test]
-fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
-    assert_ne!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
-    assert_ne!(parse_shader_opt(Some("invalid")) & FAST_MUL_LEGACY, 0);
+fn fast_legacy_mul_is_off_by_default_and_can_be_enabled() {
+    assert_eq!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
+    assert_eq!(parse_shader_opt(Some("invalid")) & FAST_MUL_LEGACY, 0);
     assert_eq!(parse_shader_opt(Some("0x100")), FAST_MUL_LEGACY);
     assert_eq!(parse_shader_opt(Some("256")), FAST_MUL_LEGACY);
     assert_eq!(parse_shader_opt(Some("0")), 0);
@@ -251,9 +251,9 @@ fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
 
 #[cfg(test)]
 #[test]
-fn fast_fp_is_on_by_default_and_can_be_disabled() {
-    assert_ne!(parse_shader_opt(None) & FAST_FP, 0);
-    assert_ne!(parse_shader_opt(Some("invalid")) & FAST_FP, 0);
+fn fast_fp_is_off_by_default_and_can_be_enabled() {
+    assert_eq!(parse_shader_opt(None) & FAST_FP, 0);
+    assert_eq!(parse_shader_opt(Some("invalid")) & FAST_FP, 0);
     assert_eq!(parse_shader_opt(Some("0x200")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("0")), 0);

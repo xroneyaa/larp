@@ -173,6 +173,13 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
     let corner = s.m.bin(e, Bin::URem, vid, k3);
     let (group_idx, prim_idx) = if emu.max_primitives == 1 {
         (tri, s.m.i32(0))
+    } else if emu.max_primitives.is_power_of_two() {
+        let shift = s.m.i32(emu.max_primitives.trailing_zeros());
+        let mask = s.m.i32(emu.max_primitives - 1);
+        (
+            s.m.bin(e, Bin::LShr, tri, shift),
+            s.m.bin(e, Bin::And, tri, mask),
+        )
     } else {
         let mp = s.m.i32(emu.max_primitives);
         (

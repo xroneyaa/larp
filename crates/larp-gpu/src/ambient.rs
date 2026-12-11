@@ -368,7 +368,6 @@ bool is_probe_garbage(float3 c) {
     if (c.b > 3.5 * c.g && c.b > 1.35 * c.r && c.b > 0.015) return true;
     if (c.g > 1.42 * max(c.r, c.b) && c.g > 0.015) return true;
     if (c.r < 0.30 * min(c.g, c.b) && c.g > 0.85 * c.b && max(c.g, c.b) > 0.015) return true;
-    if (c.b < 0.25 * min(c.r, c.g) && c.g > 0.88 * c.r && max(c.r, c.g) > 0.04) return true;
     return false;
 }
 #endif
@@ -448,9 +447,10 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     float3 found = all + 1.6 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    float3 room_light = min(cells[CELLS].rgb, max(found, 0.0));
+    found = lerp(found, room_light, 0.2) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    float cap = max(dot(found, LUMA) * most, 1e-6);
+    float cap = max(dot(found, LUMA) * min(most, 1.25), 1e-6);
     float3 was = max(reflected[at.xy], 0.0);
     if (is_probe_garbage(was)) was = found;
     float has = dot(was, LUMA);
@@ -480,6 +480,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
     int2 p = int2(at.xy);
     float3 c = seen(p, size);
+    if (c.z >= 999.0) return;
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
@@ -510,7 +511,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
             range_w *= smoothstep(1.0, 0.0, depth_jump);
             sum += max(over, 0.0) * rsqrt(vv + 1e-6) * range_w;
         }
-        open = lerp(0.45, 1.0, saturate(1.0 - strength * 1.4 * sum / N));
+        open = lerp(0.25, 1.0, saturate(1.0 - strength * 1.4 * sum / N));
     }
     float3 found;
     if (constant > 0.0) {
@@ -538,7 +539,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.15 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.25 * all, 2.2 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.22) * level * open;
+    float3 room_light = min(cells[CELLS].rgb, max(found, 0.0));
+    found = lerp(found, room_light, 0.22) * level * open;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     if (is_probe_garbage(was)) was = 0.0;
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -647,6 +650,7 @@ fn pass() -> Option<&'static Pass> {
     .as_ref()
 }
 
+#[cfg(test)]
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
@@ -790,7 +794,7 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
     words[6] = size[0];
     words[7] = size[1];
     words[8] = follow.to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = 1.5f32.to_bits();
     words[10] = u32::from(role == Role::Radiance && FIRST_MEAN.swap(false, Ordering::Relaxed));
     words[11] = air().to_bits();
     words[12] = 3.0f32.to_bits();
@@ -810,12 +814,12 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
     unsafe {
         host.device.CreateShaderResourceView(depth, Some(&depth_view), cpu(0));
         host.device.CreateUnorderedAccessView(image, None::<&ID3D12Resource>, Some(&image_view), cpu(1));
-        uav_barrier(l);
+        buf_uav_barrier(l, image);
         bind_roots(l, pass, &words, table);
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
-            uav_barrier(l);
+            buf_uav_barrier(l, image);
         };
         let run_buf = |pso: &ID3D12PipelineState, x, y, z, buf: &ID3D12Resource| {
             l.SetPipelineState(pso);

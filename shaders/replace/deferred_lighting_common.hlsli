@@ -106,11 +106,16 @@ static Buffer<float4> open_tbuf_f(uint base, uint off) {
 }
 
 static Texture2D<float4> open_bindless_2d(uint slot) {
-    return ResourceDescriptorHeap[min(slot, TITLE_LIMIT)];
+    return ResourceDescriptorHeap[NonUniformResourceIndex(min(slot, TITLE_LIMIT))];
 }
 
 static TextureCube<float4> open_bindless_cube(uint slot) {
-    return ResourceDescriptorHeap[min(slot, TITLE_LIMIT)];
+    return ResourceDescriptorHeap[NonUniformResourceIndex(min(slot, TITLE_LIMIT))];
+}
+
+static float3 safe_norm(float3 v) {
+    float l2 = dot(v, v);
+    return l2 > 1e-12f ? v * rsqrt(l2) : float3(0.0f, 0.0f, 1.0f);
 }
 
 static float mul_zs(float a, float b) {
@@ -409,7 +414,8 @@ static void eval_pbr_brdf(
 
     float sh_max = max(max(sheen_col.x, sheen_col.y), sheen_col.z);
     float base_sc = max(0.0f, mad(-sh_max, sheen_dfg, 1.0f));
-    spec_out = mad(spec_ggx, base_sc, sh_brdf * sheen_col);
+    float3 sh_col_scaled = float3(mul_zs(sh_brdf, sheen_col.x), mul_zs(sh_brdf, sheen_col.y), mul_zs(sh_brdf, sheen_col.z));
+    spec_out = mad(spec_ggx, base_sc, sh_col_scaled);
     diff_out = diff_c * base_sc;
 #else
     spec_out = spec_ggx;
@@ -699,7 +705,7 @@ PSOut main(float4 sv_pos : SV_Position) {
             irr = max(0.0f, c_2a0_8 * irr) * c_108.z * rcp(max(asfloat(0x3a83126fu), cld_vis));
 
             float  pos_w_z = pos_cam.z - asfloat(b_t1_180.Load(raw_addr(sh_t1_180, 0xc8u)));
-            float  h_1d    = exp2(0.25f * log2(asfloat(0x3903126fu) * pos_w_z));
+            float  h_1d    = exp2(0.25f * log2(max(asfloat(0x3903126fu) * pos_w_z, 1e-30f)));
             float3 tr_1d   = open_tex1d_f(t0, 0x1320u).SampleLevel(s0, h_1d, 0.0f).xyz;
             float3 ca_scr  = open_tex2d_f(t0, 0x0ca0u).SampleLevel(s1, c_screen.zw * float2(fpx_c, fpy_c), 0.0f).xyz;
             Texture2D<float4> tex_c80 = open_tex2d_f(t0, 0x0c80u);
@@ -726,8 +732,8 @@ PSOut main(float4 sv_pos : SV_Position) {
                 L_spec = dir_s * rsqrt(dot(dir_s, dir_s));
             }
 
-            float3 H_s = normalize(L_spec - view_i);
-            float3 H_d = normalize(L_sun  - view_i);
+            float3 H_s = safe_norm(L_spec - view_i);
+            float3 H_d = safe_norm(L_sun  - view_i);
             float ndl_d = saturate(ndl_sun);
             float ndl_s = saturate(dot(n_base, L_spec));
             float ldh_d = saturate(dot(L_sun, H_d));
@@ -1098,7 +1104,7 @@ PSOut main(float4 sv_pos : SV_Position) {
                                     cook_d = t_ck.SampleLevel(s2, cb_dir, 40.0f * l_rad).xyz;
                                     float3 sp_dir = (sp_v - (k_sp * per_s) * r_l) * inv_sp;
                                     float  b_dot  = dot(sp_dir, cp_l);
-                                    float  t_int  = b_dot - sqrt(mad(b_dot, b_dot, l_rad2 - dot(cp_l, cp_l)));
+                                    float  t_int  = b_dot - sqrt(max(0.0f, mad(b_dot, b_dot, l_rad2 - dot(cp_l, cp_l))));
                                     float3 hit_p  = mad(t_int, sp_dir, -to_l);
                                     float3 cb_s   = float3(-dot(l_right, hit_p), dot(l_up, hit_p), -dot(l_dir, hit_p));
                                     cook_s = t_ck.SampleLevel(s2, cb_s, clod).xyz;
@@ -1153,7 +1159,7 @@ PSOut main(float4 sv_pos : SV_Position) {
                                     cook_d = t_ck.SampleLevel(s2, cb_dir, 40.0f * l_rad).xyz;
                                     float3 sp_dir = mad(L_c - L_s_use, r_l, L_s_use);
                                     float  b_dot  = dot(sp_dir, to_l);
-                                    float  t_int  = b_dot - sqrt(mad(b_dot, b_dot, l_rad2 - d2_l));
+                                    float  t_int  = b_dot - sqrt(max(0.0f, mad(b_dot, b_dot, l_rad2 - d2_l)));
                                     float3 hit_p  = mad(t_int, sp_dir, -to_l);
                                     float3 cb_s   = float3(-dot(l_right, hit_p), dot(l_up, hit_p), -dot(l_dir, hit_p));
                                     cook_s = t_ck.SampleLevel(s2, cb_s, clod).xyz;
@@ -1311,8 +1317,8 @@ PSOut main(float4 sv_pos : SV_Position) {
                         float ls_lum = mad(asfloat(0x3d93a92au), l_s_col.z, mad(asfloat(0x3e59999au), l_s_col.x, asfloat(0x3f372474u) * l_s_col.y));
                         l_s_col = mad(desat_w, ls_lum - l_s_col, l_s_col);
 
-                        float3 H_d  = normalize(L_d_use - view_i);
-                        float3 H_s  = normalize(L_s_use - view_i);
+                        float3 H_d  = safe_norm(L_d_use - view_i);
+                        float3 H_s  = safe_norm(L_s_use - view_i);
                         float ndl_d = saturate(dot(n_base, L_d_use));
                         float ndl_s = saturate(dot(n_base, L_s_use));
                         float ldh_d = saturate(dot(L_d_use, H_d));
@@ -1387,7 +1393,7 @@ PSOut main(float4 sv_pos : SV_Position) {
                 uint sh_t1_000, sh_t0_3a0;
                 ByteAddressBuffer b_t1_000 = open_raw(t1, 0x0000u, sh_t1_000);
                 ByteAddressBuffer b_t0_3a0 = open_raw(t0, 0x03a0u, sh_t0_3a0);
-                float h_1d   = exp2(0.25f * log2(asfloat(0x3903126fu) * pos_w.z));
+                float h_1d   = exp2(0.25f * log2(max(asfloat(0x3903126fu) * pos_w.z, 1e-30f)));
                 float3 tr_1d = open_tex1d_f(t0, 0x1320u).SampleLevel(s0, h_1d, 0.0f).xyz;
                 float3 c_12c = asfloat(b_t1_000.Load3(raw_addr(sh_t1_000, 0x12cu)));
                 float3 c_110 = asfloat(b_t1_000.Load3(raw_addr(sh_t1_000, 0x110u)));
@@ -1433,7 +1439,7 @@ PSOut main(float4 sv_pos : SV_Position) {
     float3 ibl_diff_raw = open_tex2d_f(t0, 0x0fc0u).SampleLevel(s0, uv_scr, 0.0f).xyz;
 
     float3 f_env  = mad(dfg.x, f90 - f0, dfg.y * f0);
-    float  ms_inv = rcp(dfg.y) - 1.0f;
+    float  ms_inv = rcp(max(dfg.y, 1e-6f)) - 1.0f;
     float3 f_ms   = mad(ms_inv, f0, 1.0f) * f_env;
     float3 kd_env = (1.0f - f_env) * dfg.z;
 
@@ -1509,10 +1515,10 @@ PSOut main(float4 sv_pos : SV_Position) {
         float3 bn_v  = mad(open_tex2d_f(t0, 0x10c0u).Load(int3(bx, by, 0)).xyz, 2.0f, -1.0f);
         float  bn_l2 = dot(bn_v, bn_v);
         float  bn_l  = saturate(sqrt(bn_l2));
-        if (bn_l < 1.0f) {
+        if (bn_l2 > 1e-12f && bn_l < 1.0f) {
             float3 refl_v = view_i - (2.0f * dot(view_i, n_base)) * n_base;
             float3 bn_dir = bn_v * rsqrt(bn_l2);
-            float3 bn_mix = normalize(mad(n_base - bn_dir, bn_l, bn_dir));
+            float3 bn_mix = safe_norm(mad(n_base - bn_dir, bn_l, bn_dir));
             float  cos_a  = dot(bn_mix, refl_v) * rcp(max(asfloat(0x38d1b717u), bn_l));
             float  r_c    = max(0.1f, rough_b);
             float  ang_d  = abs(r_c - bn_l);
@@ -1554,14 +1560,20 @@ PSOut main(float4 sv_pos : SV_Position) {
     }
 
     // Final Desaturation, Exposure & MRT0 (RGBA16F) + MRT1 (30-bit 3x10F uint) Pack
+    if (any(isnan(tot_diff)) || any(isinf(tot_diff))) tot_diff = 0.0f;
+    if (any(isnan(tot_spec)) || any(isinf(tot_spec))) tot_spec = 0.0f;
     float  dlum  = mad(asfloat(0x3d93a92au), tot_diff.z, mad(asfloat(0x3e59999au), tot_diff.x, asfloat(0x3f372474u) * tot_diff.y));
     float3 d_ds  = mad(desat_w, dlum - tot_diff, tot_diff) * c_2a0.y;
     float3 s_sc  = tot_spec * c_2a0.y;
+    if (any(isnan(d_ds)) || any(isinf(d_ds))) d_ds = 0.0f;
+    if (any(isnan(s_sc)) || any(isinf(s_sc))) s_sc = 0.0f;
 
     float  c_040 = asfloat(b_t0_1640.Load(raw_addr(sh_t0_1640, 0x40u)));
     float3 out_c = mad(d_ds, g_alb, s_sc);
     float3 lum_c = mad(c_040, d_ds, s_sc);
     float  out_a = mad(asfloat(0x3d93a92au), lum_c.z, mad(asfloat(0x3e59999au), lum_c.x, asfloat(0x3f372474u) * lum_c.y));
+    if (any(isnan(out_c)) || any(isinf(out_c))) out_c = 0.0f;
+    if (isnan(out_a) || isinf(out_a)) out_a = 0.0f;
 
     uint hr = f32_to_f16_rtne(min(65504.0f, d_ds.x));
     uint hg = f32_to_f16_rtne(min(65504.0f, d_ds.y));

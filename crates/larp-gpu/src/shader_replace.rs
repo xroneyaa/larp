@@ -273,20 +273,16 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
 /// The build of `file` a host runs: `file` itself, or on a host without inline ray queries
 /// (`inline_rt` false) its build without them if it has ray queries, or none.
 fn select<'a>(file: &'a File, inline_rt: bool, hash: &str, stage: &str) -> Option<&'a File> {
-    if file.rays && !inline_rt {
-        // Its build without ray queries, where it has one: every ray a miss, as the
-        // translations' on this host. The light shadow passes need it: they do not translate,
-        // and without a replacement their dispatches are dropped, leaving their tiles of the
-        // shadow mask unwritten.
-        if let Some(no_rt) = file.no_rt.as_deref().filter(|f| !f.rays) {
-            static SAID: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
-            let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !said.iter().any(|(h, s)| h == hash && s == stage) {
-                said.push((hash.to_owned(), stage.to_owned()));
-                tracing::info!(hash, stage, file = %no_rt.path.display(), "shader replacement: its build without ray queries");
-            }
-            return Some(no_rt);
+    if !inline_rt && let Some(no_rt) = file.no_rt.as_deref().filter(|f| !f.rays) {
+        static SAID: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !said.iter().any(|(h, s)| h == hash && s == stage) {
+            said.push((hash.to_owned(), stage.to_owned()));
+            tracing::info!(hash, stage, file = %no_rt.path.display(), "shader replacement: no-rt variant");
         }
+        return Some(no_rt);
+    }
+    if file.rays && !inline_rt {
         // Its ray queries would not compile on this host, nor have structures to trace: the
         // translation, whose rays miss (`crate::rt::inline_rt`), stays.
         static SAID: std::sync::Once = std::sync::Once::new();

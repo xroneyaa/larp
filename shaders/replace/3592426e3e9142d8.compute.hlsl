@@ -208,12 +208,47 @@ cbuffer _58_60 : register(b0, space0)
     float4 _60_m0[5] : packoffset(c0);
 };
 
+#ifdef LARP_NO_INLINE_RT
+// No-RT fallback: inline ray queries replaced by stubs that always report a miss (GPU without DXR 1.1).
+#undef RaytracingAccelerationStructure
+struct NoRtAS { uint unused; };
+template<uint QueryFlags> struct NoRtQuery {
+    float tmax;
+    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) { tmax = ray.TMax; }
+    bool Proceed() { return false; }
+    void Abort() {}
+    void CommitNonOpaqueTriangleHit() {}
+    uint CommittedStatus() { return 0u; }
+    uint CandidateType() { return 0u; }
+    float CommittedRayT() { return tmax; }
+    bool CommittedTriangleFrontFace() { return false; }
+    float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    float2 CandidateTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    float3x4 CommittedObjectToWorld3x4() { return (float3x4)0; }
+    uint CommittedInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CommittedInstanceIndex() { return 0u; }
+    uint CommittedInstanceID() { return 0u; }
+    uint CommittedGeometryIndex() { return 0u; }
+    uint CommittedPrimitiveIndex() { return 0u; }
+    float CandidateTriangleRayT() { return 0.0f; }
+    bool CandidateTriangleFrontFace() { return false; }
+    uint CandidateInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CandidateGeometryIndex() { return 0u; }
+    uint CandidateInstanceID() { return 0u; }
+    uint CandidatePrimitiveIndex() { return 0u; }
+};
+#define RayQuery NoRtQuery
+static NoRtAS _48;
+static NoRtAS _49;
+static NoRtAS _54;
+#else
 // The host top level of structure view 0 (table at root parameter 1, dword 32; sites 1, 4, 5).
 uniform RaytracingAccelerationStructure _48 : register(t248, space1);
 // The host top level of structure view 1 (table at root parameter 1, dword 16; sites 2, 3, 6, 8).
 uniform RaytracingAccelerationStructure _49 : register(t249, space1);
 // The host top level of structure view 2 (table at root parameter 1, dword 48; site 7).
 uniform RaytracingAccelerationStructure _54 : register(t250, space1);
+#endif
 SamplerState _63 : register(s0, space0);
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
@@ -7536,7 +7571,9 @@ void comp_main()
                                             if (int(4294967295u) < int((_5073 | _5072) | _5071))
                                             {
                                                 uint _5090 = _5073 + (((_5047 * _5078) * _5047) * _5056);
+#ifndef LARP_NO_INLINE_RT
                                                 rwbuf_4_2912[min(((_5090 + (_5056 * _5071)) + ((_5056 * _5072) * _5047)), 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#endif
                                                 _8919 = _5090;
                                             }
                                             else
@@ -7558,7 +7595,9 @@ void comp_main()
                                             if (int(4294967295u) < int((_5105 | _5072) | _5071))
                                             {
                                                 uint _5118 = _5105 + (((_5047 * _5078) * _5047) * _5056);
+#ifndef LARP_NO_INLINE_RT
                                                 rwbuf_4_2912[min(((_5118 + (_5056 * _5071)) + ((_5056 * _5072) * _5047)), 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#endif
                                                 _8918 = _5118;
                                             }
                                             else
@@ -7573,14 +7612,18 @@ void comp_main()
                                         {
                                             if (int(4294967295u) < int((_5073 | _5072) | _5132))
                                             {
+#ifndef LARP_NO_INLINE_RT
                                                 rwbuf_4_2912[min((((_5073 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5132)) + ((_5056 * _5072) * _5047)), 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#endif
                                             }
                                         }
                                         if (!(_5076 || (_5106 || _5133)))
                                         {
                                             if (int(4294967295u) < int((_5105 | _5072) | _5132))
                                             {
+#ifndef LARP_NO_INLINE_RT
                                                 rwbuf_4_2912[min((((_5105 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5132)) + ((_5056 * _5072) * _5047)), 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#endif
                                             }
                                         }
                                         uint _5182 = 1u + _5072;
@@ -7589,7 +7632,9 @@ void comp_main()
                                         {
                                             if (int(4294967295u) < int((_5073 | _5182) | _5071))
                                             {
+#ifndef LARP_NO_INLINE_RT
                                                 rwbuf_4_2912[min((((_5073 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5071)) + ((_5056 * _5182) * _5047)), 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#endif
                                             }
                                         }
                                         uint _5232;
@@ -7603,7 +7648,9 @@ void comp_main()
                                             if (int(4294967295u) < int((_5105 | _5182) | _5071))
                                             {
                                                 uint _5221 = ((_5105 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5071)) + ((_5056 * _5182) * _5047);
+#ifndef LARP_NO_INLINE_RT
                                                 rwbuf_4_2912[min(_5221, 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#endif
                                                 _8917 = _5221;
                                             }
                                             else
@@ -7629,7 +7676,9 @@ void comp_main()
                                             {
                                                 uint _5243 = ((_5047 * _5078) * _5047) * _5056;
                                                 uint _5246 = ((_5073 + _5243) + (_5056 * _5132)) + ((_5056 * _5182) * _5047);
+#ifndef LARP_NO_INLINE_RT
                                                 rwbuf_4_2912[min(_5246, 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#endif
                                                 _8915 = _5246;
                                                 _8916 = _5243;
                                             }
@@ -7665,7 +7714,9 @@ void comp_main()
                                             if (int(4294967295u) < int(_5261))
                                             {
                                                 uint _5267 = (_5056 * _5182) * _5047;
+#ifndef LARP_NO_INLINE_RT
                                                 rwbuf_4_2912[min((((_5105 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5132)) + _5267), 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#endif
                                                 _8885 = _5267;
                                                 _8891 = _5132;
                                                 _8897 = _5258;

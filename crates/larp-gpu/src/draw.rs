@@ -5681,13 +5681,17 @@ impl State {
         let Some(vp) = self.viewports.first() else {
             return false;
         };
-        if w == 0 || !(vp.Width >= 1.0 && vp.Width == vp.Height) || (w as f32) < vp.Width * 1.5 && (h as f32) < vp.Height * 1.5 {
+        // Only filter the vertical 1x4 sun-cascade strip (`h >= 3*w`, full-width square cell
+        // at TopLeftX == 0), so 2D packed indoor local-light shadow atlases are never skipped.
+        if w == 0
+            || !(vp.Width >= 1.0 && vp.Width == vp.Height)
+            || h < w.saturating_mul(3)
+            || (vp.Width - w as f32).abs() >= 2.0
+            || vp.TopLeftX >= 1.0
+        {
             return false;
         }
-        let cols = ((w as f32 / vp.Width).round() as u32).max(1);
-        let cell = ((vp.TopLeftY / vp.Height).round().max(0.0) as u32)
-            .saturating_mul(cols)
-            .saturating_add((vp.TopLeftX / vp.Width).round().max(0.0) as u32);
+        let cell = (vp.TopLeftY / vp.Height).round().max(0.0) as u32;
         if cell < keep {
             return false;
         }

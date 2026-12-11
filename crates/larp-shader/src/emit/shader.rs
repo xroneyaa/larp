@@ -865,7 +865,12 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let fast_fp = super::shader_opt() & super::FAST_FP != 0 && !super::lower::testing_host_float_bits();
+        // Keep emulated Pascal mesh compute stages strictly IEEE-exact so `SV_Position`
+        // written via `rawBufferStore` matches the depth prepass (`DepthFunc == EQUAL`).
+        let fast_fp = super::shader_opt() & super::FAST_FP != 0
+            && self.emu_uav.is_none()
+            && self.emu_srv.is_none()
+            && !super::lower::testing_host_float_bits();
         self.m.set_fast_fp(fast_fp);
         let strict_outputs: Vec<u32> = self
             .outputs

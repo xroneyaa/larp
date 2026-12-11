@@ -304,9 +304,9 @@ fn replacements() {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        // The light shadow passes, which do not translate: a build without ray queries for hosts
-        // without them (`larp_gpu::shader_replace`, `File::no_rt`).
-        let no_rt = source.lines().any(|line| line.trim() == "#include \"trace_shadow_rays.hlsli\"");
+        // The light shadow passes and no-rt VBuffer voxel guard (`3592426e3e9142d8`).
+        let no_rt = source.lines().any(|line| line.trim() == "#include \"trace_shadow_rays.hlsli\"")
+            || name == "3592426e3e9142d8.compute";
         let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
         ]

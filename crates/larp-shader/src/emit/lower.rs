@@ -17299,10 +17299,8 @@ mod int_image_load_tests {
         assert_eq!(selected - sel_plain, CORRECTION, "rcp, select, mul, select, ceil");
         assert!(far <= plain + 2, "two multiplies before the ceil: {far} vs {plain}");
         assert!(iflag <= plain + 2, "v_rcp_iflag_f32: {iflag} vs {plain}");
-        // `contract_non_strict_fmad` folds `v_madak_f32`'s `mul + add` when `rcp_rounded`
-        // replaces the reciprocal (24 vs 7 binops: 17 net extra binops).
         let k = madak - madak_plain;
-        assert_eq!(k, CORRECTION - 2, "ceil(x * rcp(y) + k): {madak} vs {madak_plain}");
+        assert_eq!(k, CORRECTION, "ceil(x * rcp(y) + k): {madak} vs {madak_plain}");
     }
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
