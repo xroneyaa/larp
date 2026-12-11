@@ -40,13 +40,12 @@
 //! The title's present call never waits for any of it.
 //!
 //! Where the title presents more planes than its picture (`crate::planes`:
-//! its interface, of another size), frames are generated from the picture
-//! alone, at its own size. The other planes are copied into textures of
-//! ours at the present, since the title draws into its own again before
-//! the last of the frame's pictures is shown, and every picture shown is
-//! drawn over the window with those copies blended over it: the generated
-//! ones carry the interface of the frame they lead up to, and no interface
-//! goes through the generation.
+//! its interface, of another size), the other planes are copied at the
+//! present: the title draws into its own again before our last picture is
+//! shown. Under HUD mode generates from the scene alone and blends those
+//! copies over every shown picture. Over HUD mode blends them into the kept
+//! scene before generation and never overlays them again. A picture keeps
+//! its route even if the live setting changes while it waits to be shown.
 //!
 //! A count asked for is taken at the title's next present ([`switch`]),
 //! the one point where nothing of ours is between two of its frames but
@@ -85,7 +84,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
@@ -1166,6 +1166,27 @@ fn ran_in_order(sent: impl Iterator<Item = u64>, finished: u64) -> Vec<usize> {
     ran.into_iter().map(|(_, place)| place).collect()
 }
 
+/// Where this frame's interface enters the frame-generation path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HudRoute {
+    capture: bool,
+    bake_over: bool,
+}
+
+impl HudRoute {
+    fn for_frame(under_hud: bool, separate_planes: bool) -> Self {
+        Self { capture: under_hud && !separate_planes, bake_over: !under_hud && separate_planes }
+    }
+
+    fn over_after(self) -> bool {
+        !self.bake_over
+    }
+
+    fn same_inputs(self, earlier: Self, over_for: &[(u64, u32, i32)], earlier_over: &[(u64, u32, i32)]) -> bool {
+        self == earlier && over_for == earlier_over
+    }
+}
+
 /// The pictures of ours a frame goes through: the title's own, kept until
 /// it is shown, and the generated ones; and our copies of the planes the
 /// title lays over its picture, each with the format it is read in.
@@ -1176,6 +1197,9 @@ struct Pictures {
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
     over_for: Vec<(u64, u32, i32)>,
+    /// Immutable for queued pictures: a live toggle must not change how an
+    /// earlier kept frame is shown by `catch_up`.
+    hud_route: HudRoute,
 }
 
 /// What a generator's feature is made for: one is made again when any of
@@ -1480,12 +1504,13 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if !whole || !pictures.over.is_empty() {
+                let over = if pictures.hud_route.over_after() { pictures.over.as_slice() } else { &[] };
+                if !whole || !over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
-                    for (plane, viewed) in &pictures.over {
+                    for (plane, viewed) in over {
                         crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
                     }
                 }
@@ -1542,12 +1567,19 @@ impl Presenting {
 
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
-    fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+    fn pictures_for(
+        &mut self,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        count: usize,
+        over: &[Over],
+        hud_route: HudRoute,
+    ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
-        {
+        if let Some(p) = self.pictures.as_ref().filter(|p| {
+            p.made_for == key && p.generated.len() == count && hud_route.same_inputs(p.hud_route, &over_for, &p.over_for)
+        }) {
             return Some(p.clone());
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -1561,7 +1593,11 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
+        let mut kept_desc = desc;
+        if hud_route.bake_over {
+            kept_desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        }
+        let kept = texture(&kept_desc, PICTURE_REST)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
@@ -1574,10 +1610,13 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
+        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for, hud_route });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
+        // Size, plane layout, generation count or HUD routing changed. The
+        // old generator history describes a different picture composition.
+        self.anew = true;
         Some(made)
     }
 }
@@ -2206,7 +2245,9 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let hudless_on = crate::hudless::enabled();
+    let hud_route = HudRoute::for_frame(hudless_on, !over.is_empty());
+    let Some(pictures) = p.pictures_for(size, format, each as usize, over, hud_route) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
@@ -2214,7 +2255,6 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     };
-    let hudless_on = crate::hudless::enabled();
     let mode_flipped = p.hudless_mode != hudless_on;
     let prev_had_bare = p.had_bare;
     let reset = p.anew || inputs.reset || p.earlier.is_none() || mode_flipped;
@@ -2227,8 +2267,9 @@ pub(crate) fn present(
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present and Under HUD mode is enabled (`crate::hudless`).
-    let hudless = if over.is_empty() && hudless_on { hudless } else { None };
+    let hudless = if pictures.hud_route.capture { hudless } else { None };
     let mut used_bare = false;
+    let mut composition_failed = false;
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2254,12 +2295,23 @@ pub(crate) fn present(
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);
+            let mut kept_state = D3D12_RESOURCE_STATE_COPY_DEST;
+            if pictures.hud_route.bake_over {
+                list.ResourceBarrier(&[transition(&pictures.kept, kept_state, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                kept_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                for (plane, viewed) in &pictures.over {
+                    if !crate::planes::record_into_picture(host, list, &pictures.kept, size, format, plane, *viewed) {
+                        composition_failed = true;
+                        break;
+                    }
+                }
+            }
             list.ResourceBarrier(&[transition(
                 &pictures.kept,
-                D3D12_RESOURCE_STATE_COPY_DEST,
+                kept_state,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
-            if let Some(feature) = &feature {
+            if let Some(feature) = feature.as_ref().filter(|_| !composition_failed) {
                 let to_write: Vec<_> = pictures
                     .generated
                     .iter()
@@ -2412,6 +2464,16 @@ pub(crate) fn present(
             format_args!("a list of ours did not run"),
             || None,
         );
+        return aside(p, failed);
+    }
+    if composition_failed {
+        // Never show a partially composed kept frame or evaluate a frame
+        // without its requested HUD. The caller still owns the title's planes
+        // and presents them through its normal path.
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("frame generation: could not compose the interface before generation; presenting normally");
+        }
         return aside(p, failed);
     }
     if feature.is_none() || failure.is_some() {
@@ -3099,5 +3161,58 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod hud_route_tests {
+    use super::HudRoute;
+
+    #[test]
+    fn under_hud_uses_capture_for_single_plane_and_late_overlay_for_separate_planes() {
+        let single = HudRoute::for_frame(true, false);
+        assert!(single.capture);
+        assert!(!single.bake_over);
+        let separate = HudRoute::for_frame(true, true);
+        assert!(!separate.capture);
+        assert!(!separate.bake_over);
+        assert!(separate.over_after());
+    }
+
+    #[test]
+    fn over_hud_keeps_single_plane_full_and_bakes_separate_planes_before_generation() {
+        let single = HudRoute::for_frame(false, false);
+        assert!(!single.capture);
+        assert!(!single.bake_over);
+        let separate = HudRoute::for_frame(false, true);
+        assert!(!separate.capture);
+        assert!(separate.bake_over);
+        // This applies to kept pictures too: never draw a baked HUD twice.
+        assert!(!separate.over_after());
+    }
+
+    #[test]
+    fn plane_topology_and_layout_changes_require_new_history_in_both_modes() {
+        let full = [(1920, 1080, 28)];
+        let resized = [(1280, 720, 28)];
+        for under_hud in [false, true] {
+            let single = HudRoute::for_frame(under_hud, false);
+            let separate = HudRoute::for_frame(under_hud, true);
+            assert!(!single.same_inputs(separate, &[], &full));
+            assert!(!separate.same_inputs(single, &full, &[]));
+            assert!(!separate.same_inputs(separate, &full, &resized));
+            assert!(separate.same_inputs(separate, &full, &full));
+        }
+    }
+
+    #[test]
+    fn queued_hud_route_stays_fixed_across_a_live_mode_change() {
+        for under_hud in [false, true] {
+            let queued = HudRoute::for_frame(under_hud, true);
+            let next = HudRoute::for_frame(!under_hud, true);
+            assert_ne!(queued, next, "picture reuse must include the HUD route");
+            assert_eq!(queued.over_after(), under_hud);
+            assert_eq!(next.over_after(), !under_hud);
+        }
     }
 }

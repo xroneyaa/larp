@@ -373,6 +373,36 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    record_plane(host, list, back, size, format, plane, viewed, blend, true)
+}
+
+/// Blends a separate interface into frame generation's input, in picture
+/// coordinates. Window aspect fitting belongs only to the final show pass;
+/// applying it here too would fit the interface twice. The normal HDR UI
+/// conversion and native-output HUD placement still apply, without exposure.
+pub(crate) fn record_into_picture(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    picture: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+) -> bool {
+    record_plane(host, list, picture, size, format, plane, viewed, true, false)
+}
+
+fn record_plane(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    fit_window: bool,
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
@@ -408,7 +438,7 @@ pub(crate) fn record(
         };
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, exposure_soft().to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let window_viewport = aspect_viewport(size);
+        let window_viewport = if fit_window { aspect_viewport(size) } else { None };
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -456,5 +486,157 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+    use crate::host::transition;
+    use windows::core::Interface;
+
+    /// No game or frame-generation runtime is needed: exercise the same
+    /// copy -> RTV blend -> generator-read -> show-copy states with known
+    /// premultiplied-alpha planes. Run alone with LARP_D3D12_DEBUG=1;
+    /// an independent queue preserves validation messages.
+    #[test]
+    #[ignore = "requires D3D12 and LARP_D3D12_DEBUG=1; run alone"]
+    fn separate_hud_bakes_into_kept_picture_with_valid_barriers() {
+        larp_core::logging::init();
+        let host = crate::host::host().expect("D3D12 host");
+        assert!(crate::host::d3d12_debug_on(), "run with LARP_D3D12_DEBUG=1");
+        assert!(!crate::hdr::hdr_active(), "this readback checks SDR RGBA8");
+        let messages: ID3D12InfoQueue = host.device.cast().expect("D3D12 debug layer");
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let size = [8, 4];
+        let desc = |size: [u32; 2], flags| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size[0]),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        };
+        let make = |desc: D3D12_RESOURCE_DESC, state| crate::dlssfg::texture(&desc, state).expect("test texture");
+        let scene = make(desc(size, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let hud_size = [4, 2];
+        let hud = make(desc(hud_size, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let hud_copy = make(desc(hud_size, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST);
+        let rest = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let kept_desc = desc(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let kept = make(kept_desc, rest);
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut bytes = 0;
+        // SAFETY: a valid texture description and live output locations.
+        unsafe { host.device.GetCopyableFootprints(&kept_desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes)) };
+        let readback = host.read_back_buffer(crate::hostmem::Pool::Diagnostics, bytes).expect("readback");
+        let commands = host.new_list().expect("test list");
+        let list = &commands.list;
+        // SAFETY: the list is open, resources have the described initial
+        // states and remain alive through synchronous execution below.
+        unsafe {
+            messages.ClearStoredMessages();
+            let scene_rtv = host.rtv(0, Some(&scene), None);
+            list.ClearRenderTargetView(scene_rtv, &[0.0, 0.0, 1.0, 1.0], None);
+            let hud_rtv = host.rtv(0, Some(&hud), None);
+            list.ClearRenderTargetView(hud_rtv, &[0.5, 0.0, 0.0, 0.5], None);
+            list.ResourceBarrier(&[
+                transition(&scene, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&hud, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&kept, rest, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(&kept, &scene);
+            list.CopyResource(&hud_copy, &hud);
+            list.ResourceBarrier(&[
+                transition(&hud_copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                transition(&kept, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            ]);
+            assert!(record_into_picture(host, list, &kept, size, format, &hud_copy, format));
+            // A second plane proves that premultiplied blending keeps order.
+            list.ResourceBarrier(&[
+                transition(&hud, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                transition(&hud_copy, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            let hud_rtv = host.rtv(0, Some(&hud), None);
+            list.ClearRenderTargetView(hud_rtv, &[0.0, 0.25, 0.0, 0.25], None);
+            list.ResourceBarrier(&[transition(&hud, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyResource(&hud_copy, &hud);
+            list.ResourceBarrier(&[transition(
+                &hud_copy,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )]);
+            assert!(record_into_picture(host, list, &kept, size, format, &hud_copy, format));
+            list.ResourceBarrier(&[transition(
+                &kept,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+            list.ResourceBarrier(&[transition(&kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, rest)]);
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&kept),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&readback),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        }
+        commands.close();
+        // Do not use Host::execute here: its diagnostic drain would consume
+        // validation errors before this test can assert on them.
+        let queue: ID3D12CommandQueue = unsafe { host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }
+            .expect("test queue");
+        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("test fence");
+        // SAFETY: one closed direct list; all resources and descriptors stay
+        // live until this queue's fence completes.
+        unsafe {
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("command list"))]);
+            queue.Signal(&fence, 1).expect("signal test fence");
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while unsafe { fence.GetCompletedValue() } < 1 {
+            assert!(std::time::Instant::now() < deadline, "test queue did not finish");
+            std::thread::yield_now();
+        }
+        // SAFETY: the queue's fence has finished, the read range is the
+        // footprint returned by D3D12, and the pointer is used only while mapped.
+        unsafe {
+            host.device.GetDeviceRemovedReason().expect("device survived the blend");
+            let mut data = std::ptr::null_mut();
+            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: bytes as usize }), Some(&mut data)).expect("map");
+            let data = std::slice::from_raw_parts(data.cast::<u8>(), bytes as usize);
+            for y in 0..size[1] as usize {
+                for x in 0..size[0] as usize {
+                    let at = footprint.Offset as usize + y * footprint.Footprint.RowPitch as usize + x * 4;
+                    let rgba = &data[at..at + 4];
+                    for (got, wanted) in rgba.iter().zip([96u8, 64, 96, 255]) {
+                        assert!(got.abs_diff(wanted) <= 2, "pixel ({x},{y}): {rgba:?}");
+                    }
+                }
+            }
+            readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            let mut errors = Vec::new();
+            for i in 0..messages.GetNumStoredMessages() {
+                let mut length = 0;
+                messages.GetMessage(i, None, &mut length).expect("message size");
+                let mut storage = vec![0u64; length.div_ceil(size_of::<u64>())];
+                let message = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                messages.GetMessage(i, Some(message), &mut length).expect("message");
+                let message = &*message;
+                if message.Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION || message.Severity == D3D12_MESSAGE_SEVERITY_ERROR {
+                    let text = std::slice::from_raw_parts(message.pDescription, message.DescriptionByteLength);
+                    errors.push(String::from_utf8_lossy(text).trim_end_matches('\0').to_owned());
+                }
+            }
+            assert!(errors.is_empty(), "D3D12 validation errors: {}", errors.join("\n"));
+        }
+        eprintln!("separate HUD bake: all 32 pixels match ordered alpha composition; no D3D12 errors");
     }
 }

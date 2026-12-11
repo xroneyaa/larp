@@ -17,7 +17,7 @@
 //! ([`presented`], from `crate::dlssfg`) takes the first copy submitted
 //! for it since the target's last present.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -38,31 +38,45 @@ use crate::pipeline::host::HostPipeline;
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// Whether frame generation captures HUD-less frames (live-configurable via
-/// `settings.rs` `frame_gen_hud` or `LARP_FG_HUDLESS`).
-static ENABLED: AtomicBool = AtomicBool::new(true);
-static INITIALIZED: AtomicBool = AtomicBool::new(false);
+/// `settings.rs` `frame_gen_hud` or `LARP_FG_HUDLESS`). The state and its
+/// initialization are published together: no reader can see an initialized
+/// mode before its value, nor can an environment read overwrite a live update.
+const UNINITIALIZED: u8 = 0;
+const OVER_HUD: u8 = 1;
+const UNDER_HUD: u8 = 2;
+static MODE: AtomicU8 = AtomicU8::new(UNINITIALIZED);
 
-fn init_from_env() {
-    if !INITIALIZED.swap(true, Ordering::AcqRel) {
-        let on = !std::env::var("LARP_FG_HUDLESS").is_ok_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "off" | "false" | "no" | "over" | "over hud" | "full"
-            )
-        });
-        ENABLED.store(on, Ordering::Release);
-        if !on {
-            tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off (Over HUD mode)");
-        }
+fn mode_value(on: bool) -> u8 {
+    if on { UNDER_HUD } else { OVER_HUD }
+}
+
+fn env_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no" | "over" | "over hud" | "full"
+        )
+    })
+}
+
+fn enabled_or_init(mode: &AtomicU8, init: impl FnOnce() -> bool) -> bool {
+    let current = mode.load(Ordering::Acquire);
+    if current != UNINITIALIZED {
+        return current == UNDER_HUD;
     }
+    let initial = mode_value(init());
+    let published = match mode.compare_exchange(UNINITIALIZED, initial, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => initial,
+        Err(current) => current,
+    };
+    published == UNDER_HUD
 }
 
 /// Switches HUD-less capture on (`true` = Under HUD / clean UI) or off
 /// (`false` = Over HUD / interpolate full frame), live at the next frame.
 pub(crate) fn set_enabled(on: bool) {
-    INITIALIZED.store(true, Ordering::Release);
-    let was = ENABLED.swap(on, Ordering::AcqRel);
-    if was != on {
+    let value = mode_value(on);
+    if MODE.swap(value, Ordering::AcqRel) != value {
         tracing::info!(under_hud = on, "hudless: mode updated");
     }
 }
@@ -70,10 +84,13 @@ pub(crate) fn set_enabled(on: bool) {
 /// Whether HUD-less capture is currently enabled.
 #[inline]
 pub(crate) fn enabled() -> bool {
-    if !INITIALIZED.load(Ordering::Acquire) {
-        init_from_env();
-    }
-    ENABLED.load(Ordering::Relaxed)
+    enabled_or_init(&MODE, || {
+        let on = env_enabled(std::env::var("LARP_FG_HUDLESS").ok().as_deref());
+        if !on {
+            tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off (Over HUD mode)");
+        }
+        on
+    })
 }
 
 /// Whether draws are looked at for the colour without the interface:
@@ -386,4 +403,65 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::{AtomicU8, Ordering, OVER_HUD, UNDER_HUD, UNINITIALIZED, enabled_or_init, env_enabled, mode_value};
+
+    #[test]
+    fn hudless_env_aliases_keep_the_existing_default() {
+        assert!(env_enabled(None));
+        for value in ["", "1", "on", "under hud", "unexpected"] {
+            assert!(env_enabled(Some(value)), "{value:?}");
+        }
+        for value in ["0", "off", "false", "no", "over", "over hud", "full", " OVER HUD "] {
+            assert!(!env_enabled(Some(value)), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn hudless_initialization_publishes_value_and_state_together() {
+        for on in [false, true] {
+            let mode = AtomicU8::new(UNINITIALIZED);
+            assert_eq!(enabled_or_init(&mode, || on), on);
+            assert_eq!(mode.load(Ordering::Acquire), mode_value(on));
+            assert_eq!(enabled_or_init(&mode, || panic!("already initialized")), on);
+        }
+    }
+
+    #[test]
+    fn hudless_live_setting_before_initialization_skips_environment() {
+        for value in [OVER_HUD, UNDER_HUD] {
+            let mode = AtomicU8::new(value);
+            assert_eq!(enabled_or_init(&mode, || panic!("live setting must win")), value == UNDER_HUD);
+        }
+    }
+
+    #[test]
+    fn hudless_live_setting_during_environment_read_is_not_overwritten() {
+        // Deterministically interleave a live update between the initial load
+        // and publication, without touching process-global state or env vars.
+        for live in [false, true] {
+            let mode = AtomicU8::new(UNINITIALIZED);
+            let on = enabled_or_init(&mode, || {
+                mode.store(mode_value(live), Ordering::Release);
+                !live
+            });
+            assert_eq!(on, live);
+            assert_eq!(mode.load(Ordering::Acquire), mode_value(live));
+        }
+    }
+
+    #[test]
+    fn hudless_concurrent_initializer_reads_the_published_value() {
+        let mode = AtomicU8::new(UNINITIALIZED);
+        let on = enabled_or_init(&mode, || {
+            // Another initializer completes while this one's env read waits.
+            assert!(!enabled_or_init(&mode, || false));
+            true
+        });
+        assert!(!on);
+        assert_eq!(mode.load(Ordering::Acquire), OVER_HUD);
+    }
 }
