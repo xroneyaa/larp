@@ -103,8 +103,7 @@ pub(crate) struct HostHeap {
     /// given back (changed under `next`'s lock; `u32::MAX`: none). Until
     /// something is given back the free runs only shrink, so a run of that
     /// length or longer is refused without the search, which walks the
-    /// whole ring under the lock every taker needs. (A free run that lies
-    /// across the place the search starts from is seen by neither.)
+    /// whole ring under the lock every taker needs.
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
@@ -1110,6 +1109,37 @@ pub(crate) mod drawstat {
     }
 }
 
+// Ported from larpcity/larp a06698e2 (#5930), rebuilding #3640.
+/// Search from `next` to the end, then far enough past `next` from the
+/// start to find a contiguous free run straddling the search cursor.
+/// From zero the first range covers everything, so no second scan is needed.
+fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
+    let next = next.min(len);
+    let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
+    (next..len).chain(0..back)
+}
+
+/// Find `n` consecutive free slots in cursor order. A run cannot wrap
+/// past the heap's end, even though the search itself wraps once.
+fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
+    let len = taken.len();
+    if n == 0 || n > len {
+        return None;
+    }
+    let (mut run, mut last) = (0, usize::MAX);
+    for at in search_order(len, next, n) {
+        if at != last.wrapping_add(1) {
+            run = 0;
+        }
+        last = at;
+        run = if taken[at] { 0 } else { run + 1 };
+        if run == n {
+            return Some(at + 1 - n);
+        }
+    }
+    None
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1127,23 +1157,9 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        // Also find a free run beginning before `next` and continuing past it.
+        // Keep the search and allocation under the existing `next` lock.
+        let found = if enough { free_run(taken, *next as usize, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -6099,5 +6115,73 @@ mod tests {
             after.as_secs_f64() * 1000.0,
             before.as_secs_f64() / after.as_secs_f64().max(1e-9),
         );
+    }
+}
+
+/// Pure CPU coverage for the dynamic descriptor-ring search (#5930).
+#[cfg(test)]
+mod free_run_tests {
+    use super::{free_run, search_order};
+
+    fn ring(taken: &str) -> Vec<bool> {
+        taken.bytes().map(|b| b == b'x').collect()
+    }
+
+    #[test]
+    fn a_run_that_lies_across_next_is_found() {
+        let t = ring("xx....xx");
+        // The old search saw 4..6 and 2..4 separately and refused this run.
+        assert_eq!(free_run(&t, 4, 4), Some(2));
+        assert_eq!(free_run(&t, 2, 4), Some(2));
+        assert_eq!(free_run(&t, 6, 4), Some(2));
+        assert_eq!(free_run(&t, 4, 5), None);
+        // The search wraps, but an allocated run must never wrap.
+        assert_eq!(free_run(&ring("..xxxx.."), 6, 4), None);
+        assert_eq!(free_run(&ring("..xxxx.."), 0, 2), Some(0));
+    }
+
+    #[test]
+    fn from_zero_each_slot_is_looked_at_once() {
+        assert!(search_order(8, 0, 3).eq(0..8));
+        assert_eq!(free_run(&ring(".x.x.x.x"), 0, 3), None);
+        assert!(search_order(8, 5, 3).eq((5..8).chain(0..7)));
+        assert!(search_order(8, 9, 3).eq(0..8));
+    }
+
+    #[test]
+    fn nothing_free_or_too_long() {
+        assert_eq!(free_run(&ring("xxxx"), 1, 1), None);
+        assert_eq!(free_run(&ring("...."), 0, 5), None);
+        assert_eq!(free_run(&ring("...."), 0, 0), None);
+        assert_eq!(free_run(&ring("...."), 9, 4), Some(0));
+    }
+
+    #[test]
+    fn every_small_ring_matches_a_naive_contiguous_search() {
+        // Enumerate every occupancy bitmap, cursor and request size, including
+        // invalid sizes/cursors. The oracle inspects ordinary slices only, so
+        // it cannot accept a run wrapping past the end of the heap.
+        for len in 1usize..=10 {
+            for mask in 0usize..1 << len {
+                let taken: Vec<bool> = (0..len).map(|at| mask & (1 << at) != 0).collect();
+                for next in 0..=len + 1 {
+                    for n in 0..=len + 1 {
+                        let expected = if n == 0 || n > len {
+                            None
+                        } else {
+                            let cursor = next.min(len);
+                            (cursor..len).chain(0..cursor).find(|&at| {
+                                at + n <= len && taken[at..at + n].iter().all(|&used| !used)
+                            })
+                        };
+                        assert_eq!(
+                            free_run(&taken, next, n),
+                            expected,
+                            "len={len}, mask={mask:#x}, next={next}, n={n}",
+                        );
+                    }
+                }
+            }
+        }
     }
 }
