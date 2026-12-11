@@ -408,8 +408,15 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
     code
 }
 
-/// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
-/// and pool together before changing the mapped image or starting title threads.
+/// Only the original native ultrawide profiles opt out of the title's TAA
+/// upscaling. Extra 16:9 output modes must preserve its two-thirds fallback;
+/// PC upscalers choose their render size independently in `fsr_render_size`.
+fn sdr_temporal_scale(output: (u32, u32)) -> f32 {
+    if matches!(output, (3440, 1440) | (5120, 1440)) { 1.0 } else { 2.0 / 3.0 }
+}
+
+/// Custom SDR output, based on Darner's native ultrawide profile (GPL-3.0-or-later).
+/// Verify the mode, scale and pool before changing the mapped image or starting threads.
 pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
     anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
     let mode = base + 0x0615_c100;
@@ -442,7 +449,13 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
         larp_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
         larp_loader::patch(copy, &stock_copy, &jump)?;
         larp_loader::patch(mode, &stock_mode, &new_mode)?;
-        larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
+        let temporal_scale = sdr_temporal_scale(output);
+        if temporal_scale != 2.0 / 3.0 {
+            larp_loader::patch(scale, &stock_scale, &temporal_scale.to_le_bytes())?;
+        }
+        tracing::info!(width = output.0, height = output.1, temporal_scale,
+            ui_pool_mb = ui_pool_bytes_for_layout(legacy, output) >> 20,
+            "hook: custom SDR output verified (PC upscalers select their own render size)");
         if let Some(address) = crate::hud_virtual::pool_address() {
             // A live resize may temporarily need the previous layout's pool.
             // The title's assert assumes the pool is within 2 MiB of the
@@ -466,7 +479,8 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
 
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
 /// pool sizes in the retail build when a custom output resolution is requested,
-/// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
+/// matching the expected UI surface layout checked at `+0x247AF2D`. Other title
+/// assertions can use the same `0x80000003` exit code.
 pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
     const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
@@ -514,7 +528,28 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
 
 #[cfg(test)]
 mod ui_pool_tests {
-    use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
+    use super::{SETTINGS_CAVE, sdr_temporal_scale, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
+
+    #[test]
+    fn low_resolution_modes_preserve_the_titles_temporal_scale() {
+        for output in [(1600, 900), (1152, 648), (1024, 576), (960, 540), (848, 480), (640, 360)] {
+            assert_eq!(sdr_temporal_scale(output).to_le_bytes(), (2.0f32 / 3.0).to_le_bytes(), "{output:?}");
+        }
+        for output in [(3440, 1440), (5120, 1440)] {
+            assert_eq!(sdr_temporal_scale(output), 1.0, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn low_resolution_ui_pool_has_less_than_one_page_of_slack() {
+        let tiled = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 65_536;
+        for (w, h) in [(1600, 900), (1152, 648), (1024, 576), (960, 540), (848, 480), (640, 360)] {
+            let used = 2 * tiled(3840, 2160) + 2 * tiled(w, h);
+            let allocated = u64::from(ui_pool_bytes_for(w, h));
+            assert!(allocated >= used && allocated - used < 2 << 20, "{w}x{h}: {allocated} for {used}");
+        }
+        assert_eq!(ui_pool_bytes_for(848, 480), 68 << 20);
+    }
 
     #[test]
     fn settings_copy_reads_the_shared_hud_size() {

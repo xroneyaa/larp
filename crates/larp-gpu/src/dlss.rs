@@ -319,12 +319,36 @@ pub fn answers() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    render_size_at_scale(width, height, f32::from_bits(taken() as u32))
+}
+
+fn render_size_at_scale(width: i32, height: i32, scale: f32) -> (i32, i32) {
+    let scale = f64::from(scale);
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
     (side(width), side(height))
+}
+
+#[cfg(test)]
+mod render_grid_tests {
+    use super::render_size_at_scale;
+
+    #[test]
+    fn low_resolutions_fit_the_output_at_every_offered_scale() {
+        for (w, h) in [(1600, 900), (1280, 720), (1152, 648), (1024, 576), (960, 540), (848, 480), (640, 360)] {
+            for scale in [1.0, 0.77, 2.0 / 3.0, 0.58, 0.5, 0.45, 0.4, 1.0 / 3.0] {
+                let (rw, rh) = render_size_at_scale(w, h, scale);
+                assert!(rw >= 16 && rw <= w && rw % 16 == 0, "{w}x{h} at {scale}: {rw}");
+                assert!(rh >= 16 && rh <= h && rh % 16 == 0, "{w}x{h} at {scale}: {rh}");
+            }
+        }
+        assert_eq!(render_size_at_scale(848, 480, 1.0), (848, 480));
+        assert_eq!(render_size_at_scale(960, 540, 1.0), (960, 528));
+        assert_eq!(render_size_at_scale(848, 480, 2.0 / 3.0), (560, 320));
+        assert_eq!(render_size_at_scale(848, 480, 0.5), (432, 240));
+    }
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).

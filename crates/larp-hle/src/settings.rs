@@ -1547,7 +1547,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
-    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
+    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size, size_of};
 
     use super::{
         Opt, Pick, State, apply_draw_scale, applying, env, file, get, legacy_ui_size, lod_hold,
@@ -1583,6 +1583,22 @@ mod tests {
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));
         assert_eq!(parse(res, "800x600"), None);
+    }
+
+    #[test]
+    fn low_resolution_output_writes_dimensions_and_matching_legacy_ui() {
+        let target = SETTINGS.iter().find(|s| matches!(s.target, Target::OutputSize { .. })).unwrap().target;
+        for (w, h) in [(1024, 576), (960, 540), (848, 480), (640, 360)] {
+            let mut block = vec![0u8; BLOCK_SIZE];
+            // SAFETY: a full settings block, with the offsets of the title's table.
+            unsafe {
+                put(block.as_mut_ptr(), target, size(w, h));
+                assert_eq!(get(block.as_ptr(), target).map(size_of), Some((w, h)));
+            }
+            assert_eq!(block[0x638], 1, "{w}x{h}");
+            assert_eq!(u32::from_le_bytes(block[0x63c..0x640].try_into().unwrap()), 3840);
+            assert_eq!(u32::from_le_bytes(block[0x640..0x644].try_into().unwrap()), 2160);
+        }
     }
 
     #[test]

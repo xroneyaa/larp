@@ -87,12 +87,35 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** Your game folder is missing **`data\ttdb\graphics\ttdb_graphics.ttpf`** (exact size **`34,411,776` bytes**). Incomplete game dumps sometimes only have `ttdb_peds.ttpf`, `ttdb_props.ttpf`, and `textures_loose.ttpf` inside `data\ttdb\` with no `graphics\` subfolder. When the game looks up a graphics texture database key while entering the world, it hits this exact breakpoint.
 - **Fix:** Check `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf`. Restore/recheck that file from a complete game package, and verify `Larp\game-dir.txt` points to the complete game directory.
 
-### `+0x247af2d` — Crashes Immediately at Startup (`System Init, Frame 0`) After Changing Resolution
-- **Exact Cause:** On older builds, changing `resolution` away from the console preset's native output size (`3840x2160` on `series-x.cmd`, `1920x1080` on `series-s.cmd`) asserted the UI render-target pool check at `+0x247af2d`. Current builds automatically patch the retail UI pool (`+0x247AD4A` / `+0x247AD45`) for supported presets (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`, plus `3440x1440` and `5120x1440`), so this error now only triggers on older versions or unsupported custom dimensions.
-- **Fix:**
-  1. Update to a recent build that supports `2560x1440` / `1440p`, `1920x1080` / `1080p`, `1664x936` / `936p`, and `1280x720` / `720p` on Series X, or delete `resolution = ...` from `Larp\data\7952987A\settings.ini` to reset to console default.
-  2. You can also keep output resolution higher and lower **`Upscaler Scale`** in the `F10` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
-  3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)).
+### `+0x247af2d` — UI Pool Assertion After Changing Resolution
+
+This offset identifies the UI render-target pool check; the exit code alone does not.
+The retail custom-output hook adjusts its pool to the verified legacy UI and output
+sizes, including the low-resolution presets. For `848x480` with the normal `3840x2160`
+legacy HUD, the calculated pool is 68 MiB with 0.75 MiB unused (below the check's
+2 MiB limit). That calculation does not establish that every title allocation path
+uses the assumed layout.
+
+If the assertion still occurs, do not skip the assertion or assume that all
+`0x80000003` crashes have this cause. Collect the actual crash address and settings.
+
+#### Reporting a 480p / sub-720p startup crash
+
+1. After the failed run, execute `bin\larp.exe zip-logs` from the `Larp` directory.
+   Review the resulting archive before sharing it; it may contain personal paths.
+   It includes the play log, title crash log and settings when found.
+2. Include the build version, GPU/driver, Series S/X preset, exact `resolution`,
+   `upscaler`, and `upscaler_mode`, and whether the same build launches at 720p.
+3. `480p` means `848x480`; `580p` is an alias for `1024x576`.
+4. Test10 preserves the title's stock two-thirds internal scale for the extra
+   16:9 modes when using its own upscaler. Test4–test9 accidentally reused the
+   ultrawide native-scale policy. PC FSR/DLSS/DittoSR keep their explicit scale.
+   This fixes that policy error, not every possible breakpoint at 480p.
+5. As a temporary comparison, use `resolution = 1280x720` with FSR Performance;
+   restart after changing output resolution. Keep the cache for comparisons.
+
+For **21:9 / 32:9 ultrawide**, the existing `3440x1440` and `5120x1440`
+native-output profiles are unchanged.
 
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
