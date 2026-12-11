@@ -541,7 +541,9 @@ mod ui_pool_tests {
     }
 
     #[test]
-    fn low_resolution_ui_pool_has_less_than_one_page_of_slack() {
+    fn assumed_four_surface_pool_has_less_than_one_page_of_slack() {
+        // This checks the arithmetic, not the retail allocation predicate.
+        // Upstream #5028 observed legacy-only demand in a different 360p build.
         let tiled = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 65_536;
         for (w, h) in [(1600, 900), (1152, 648), (1024, 576), (960, 540), (848, 480), (640, 360)] {
             let used = 2 * tiled(3840, 2160) + 2 * tiled(w, h);

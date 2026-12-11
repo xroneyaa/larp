@@ -94,7 +94,12 @@ The retail custom-output hook adjusts its pool to the verified legacy UI and out
 sizes, including the low-resolution presets. For `848x480` with the normal `3840x2160`
 legacy HUD, the calculated pool is 68 MiB with 0.75 MiB unused (below the check's
 2 MiB limit). That calculation does not establish that every title allocation path
-uses the assumed layout.
+uses the assumed layout. [Upstream #5028](https://github.com/larpcity/larp/issues/5028)
+records a different local Series S `640x360` build failing this check with
+`rax = 0x240000` (2.25 MiB unused): its trace and patch indicate legacy-only
+allocation, not the four-surface model. That build forced native temporal scale;
+test10 preserves the stock fallback. Without a same-build allocation trace,
+neither that 360p workaround nor a guessed 64 MiB pool should be applied to 480p.
 
 If the assertion still occurs, do not skip the assertion or assume that all
 `0x80000003` crashes have this cause. Collect the actual crash address and settings.
