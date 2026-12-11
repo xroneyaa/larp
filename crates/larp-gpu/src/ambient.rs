@@ -987,14 +987,21 @@ mod tests {
     /// root-signature, descriptor-table, or UAV format mismatches (`DXGI_ERROR_DEVICE_REMOVED`).
     #[test]
     fn the_passes_execute_without_device_removal() {
-        use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
         use windows::core::Interface;
 
+        larp_core::logging::init();
         let Some(host) = host() else {
+            eprintln!("ambient device smoke skipped: no supported D3D12 host");
             return;
         };
         let device = &host.device;
+        let messages = if crate::host::d3d12_debug_on() {
+            Some(device.cast::<ID3D12InfoQueue>().expect("D3D12 debug layer"))
+        } else {
+            None
+        };
         let pass = make(device, |bytes| host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes))
             .expect("ambient passes");
 
@@ -1088,6 +1095,9 @@ mod tests {
 
         // SAFETY: self-contained command queue, allocator, list, and fence on `host.device`.
         unsafe {
+            if let Some(messages) = &messages {
+                messages.ClearStoredMessages();
+            }
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -1224,10 +1234,28 @@ mod tests {
             let event = CreateEventW(None, false, false, None).expect("CreateEventW");
             queue.Signal(&fence, 1).expect("Signal");
             fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
-            WaitForSingleObject(event, INFINITE);
+            let waited = WaitForSingleObject(event, 10_000);
             let _ = CloseHandle(event);
+            assert_eq!(waited, WAIT_OBJECT_0, "ambient device smoke did not finish in 10 seconds");
 
             device.GetDeviceRemovedReason().expect("D3D12 device removed during ambient passes");
+            if let Some(messages) = &messages {
+                let mut errors = Vec::new();
+                for i in 0..messages.GetNumStoredMessages() {
+                    let mut length = 0;
+                    messages.GetMessage(i, None, &mut length).expect("message size");
+                    let mut storage = vec![0u64; length.div_ceil(size_of::<u64>())];
+                    let message = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    messages.GetMessage(i, Some(message), &mut length).expect("message");
+                    let message = &*message;
+                    if message.Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION || message.Severity == D3D12_MESSAGE_SEVERITY_ERROR {
+                        let text = std::slice::from_raw_parts(message.pDescription, message.DescriptionByteLength);
+                        errors.push(String::from_utf8_lossy(text).trim_end_matches('\0').to_owned());
+                    }
+                }
+                assert!(errors.is_empty(), "D3D12 ambient validation errors: {}", errors.join("\n"));
+            }
         }
+        eprintln!("ambient device smoke executed all roles and shared-buffer reuse; debug_checked={}", messages.is_some());
     }
 }

@@ -495,6 +495,51 @@ mod gpu_tests {
     use crate::host::transition;
     use windows::core::Interface;
 
+    // Optional Agility-aware libtest build (MSVC). Cargo's `--profile test`
+    // selects the test harness; trailing rustc arguments affect only this
+    // package target, not dependencies:
+    // cargo rustc -p larp-gpu --lib --profile test -- \
+    //   -C link-arg=/EXPORT:D3D12SDKVersion,DATA \
+    //   -C link-arg=/EXPORT:D3D12SDKPath,DATA
+    // Put the official matching 1.620.2 x64 D3D12Core.dll and
+    // d3d12SDKLayers.dll in D3D12 beside that test executable, then run this
+    // ignored test alone in a fresh process. Normal cargo test does not
+    // export these symbols or change its runtime selection.
+    #[cfg(target_env = "msvc")]
+    #[unsafe(no_mangle)]
+    #[used]
+    static D3D12SDKVersion: u32 = 620;
+
+    #[cfg(target_env = "msvc")]
+    #[repr(transparent)]
+    struct SdkPath(*const u8);
+    // SAFETY: the pointer refers to an immutable, static NUL-terminated string.
+    #[cfg(target_env = "msvc")]
+    unsafe impl Sync for SdkPath {}
+
+    #[cfg(target_env = "msvc")]
+    #[unsafe(no_mangle)]
+    #[used]
+    static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr().cast());
+
+    fn log_d3d12_runtime() {
+        use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+        use windows::core::w;
+        // SAFETY: query only an already-loaded module; the owned UTF-16
+        // buffer is valid for its stated length. No module is loaded here.
+        unsafe {
+            match GetModuleHandleW(w!("D3D12Core.dll")) {
+                Ok(module) => {
+                    let mut path = vec![0u16; 32_768];
+                    let length = GetModuleFileNameW(Some(module), &mut path) as usize;
+                    assert!(length > 0 && length < path.len(), "D3D12Core module path");
+                    eprintln!("D3D12 test runtime: {}", String::from_utf16_lossy(&path[..length]));
+                }
+                Err(error) => eprintln!("D3D12 test runtime: D3D12Core.dll not loaded ({error})"),
+            }
+        }
+    }
+
     /// No game or frame-generation runtime is needed: exercise the same
     /// copy -> RTV blend -> generator-read -> show-copy states with known
     /// premultiplied-alpha planes. Run alone with LARP_D3D12_DEBUG=1;
@@ -503,7 +548,9 @@ mod gpu_tests {
     #[ignore = "requires D3D12 and LARP_D3D12_DEBUG=1; run alone"]
     fn separate_hud_bakes_into_kept_picture_with_valid_barriers() {
         larp_core::logging::init();
-        let host = crate::host::host().expect("D3D12 host");
+        let host = crate::host::host();
+        log_d3d12_runtime();
+        let host = host.expect("D3D12 host");
         assert!(crate::host::d3d12_debug_on(), "run with LARP_D3D12_DEBUG=1");
         assert!(!crate::hdr::hdr_active(), "this readback checks SDR RGBA8");
         let messages: ID3D12InfoQueue = host.device.cast().expect("D3D12 debug layer");
