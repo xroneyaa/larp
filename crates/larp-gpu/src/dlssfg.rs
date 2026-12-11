@@ -295,6 +295,12 @@ pub fn ask_generator(which: Option<u32>) {
     );
 }
 
+/// Switches whether frame generation runs under the game HUD (`under_hud = true`, clean UI)
+/// or over the full frame including the HUD (`under_hud = false`), live at the next present.
+pub fn ask_hudless(under_hud: bool) {
+    crate::hudless::set_enabled(under_hud);
+}
+
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
@@ -1297,6 +1303,10 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// Last `hudless::enabled()` state used for temporal reset on live toggle.
+    hudless_mode: bool,
+    /// Whether the previous generated frame used a separated HUD-less (`bare`) input.
+    had_bare: bool,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1334,6 +1344,8 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            hudless_mode: crate::hudless::enabled(),
+            had_bare: false,
         })
     }
 
@@ -2202,7 +2214,10 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
+    let hudless_on = crate::hudless::enabled();
+    let mode_flipped = p.hudless_mode != hudless_on;
+    let prev_had_bare = p.had_bare;
+    let reset = p.anew || inputs.reset || p.earlier.is_none() || mode_flipped;
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
@@ -2211,8 +2226,9 @@ pub(crate) fn present(
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
-    // plane of the present ([`crate::hudless`]).
-    let hudless = if over.is_empty() { hudless } else { None };
+    // plane of the present and Under HUD mode is enabled (`crate::hudless`).
+    let hudless = if over.is_empty() && hudless_on { hudless } else { None };
+    let mut used_bare = false;
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2292,6 +2308,8 @@ pub(crate) fn present(
                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
                             }
                         });
+                        used_bare = bare.is_some();
+                        let fsr_reset = reset || (context.library() == crate::ffx::Library::Ditto && used_bare != prev_had_bare);
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
@@ -2307,7 +2325,7 @@ pub(crate) fn present(
                             planes: inputs.planes,
                             fov: inputs.fov,
                             frame_ms,
-                            reset,
+                            reset: fsr_reset,
                             position,
                             up,
                             right,
@@ -2326,10 +2344,17 @@ pub(crate) fn present(
                         }
                     }
                     Of::Mvfg(context) => {
+                        let bare = hudless.as_ref().filter(|h| {
+                            crate::mvfg::interface_ready() && {
+                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
+                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                            }
+                        });
+                        used_bare = bare.is_some();
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: bare.unwrap_or(&pictures.kept),
                             outputs: &pictures.generated,
                             size,
                             format,
@@ -2337,9 +2362,17 @@ pub(crate) fn present(
                             vectors_scale: inputs.vectors_scale,
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
-                            reset,
+                            reset: reset || (used_bare != prev_had_bare),
                         };
                         failure = context.generate(list, &frame).err();
+                        if let (None, Some(bare)) = (&failure, bare)
+                            && let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
+                        {
+                            static SAID: AtomicBool = AtomicBool::new(false);
+                            if !SAID.swap(true, Relaxed) {
+                                tracing::warn!("MVFG frame generation: the interface not put back ({why})");
+                            }
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -2361,6 +2394,8 @@ pub(crate) fn present(
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.hudless_mode = hudless_on;
+    p.had_bare = used_bare;
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

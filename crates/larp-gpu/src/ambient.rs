@@ -61,6 +61,8 @@ pub(crate) enum Role {
     Miss,
     /// Clamps indoor volumetric air sky-light inscattering (`CS_AccumulateLocalLightInscatteringVolume`).
     Air,
+    /// Clamps indoor sky-tinted volumetric/transparent alpha volume (`CS_SpatialFilterAlpha`).
+    Alpha,
 }
 
 /// The program's part in this, by its name in the container.
@@ -72,6 +74,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -99,10 +103,13 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Volumetric air inscattering UAV slot (`CS_AccumulateLocalLightInscatteringVolume`).
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Spatial alpha volume UAV slot (`CS_SpatialFilterAlpha`).
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
 /// The images' formats: R32_UINT holding R9G9B9E5, R11G11B10_FLOAT.
 pub(crate) const LIGHT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_UINT;
 pub(crate) const RADIANCE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R11G11B10_FLOAT;
 pub(crate) const AIR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R11G11B10_FLOAT;
+pub(crate) const ALPHA_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R11G11B10_FLOAT;
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and reads the depth it is given (32-bit, the picture's
 /// size).
@@ -112,13 +119,15 @@ pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
 /// Water's are left as they are (the depth there is of what lies under it).
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
-/// The share of the estimate reflections take (`0.5` keeps indoor floors/walls from blowing out).
-const REFLECTED: f32 = 0.5;
+/// The share of the estimate reflections take (`0.45` keeps indoor glass/rim from blowing out).
+const REFLECTED: f32 = 0.45;
 /// Indoor air inscattering cap as a multiple of surrounding room light (`LARP_AMBIENT_AIR`).
-const AIR_DEFAULT: f32 = 0.6;
+const AIR_DEFAULT: f32 = 0.5;
+/// Indoor spatial-alpha volume cap as a multiple of surrounding room light (`LARP_AMBIENT_ALPHA`).
+const ALPHA_DEFAULT: f32 = 0.5;
 /// The share of the estimate with `LARP_AMBIENT` unset: keeps indoor shadows readable without
-/// washing out rooms (`0.75` vs `1.8`).
-const SHARE: f32 = 0.75;
+/// washing out rooms (`0.65`).
+const SHARE: f32 = 0.65;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -185,10 +194,29 @@ fn parse_air(value: Option<&str>) -> f32 {
 }
 
 /// Indoor air inscattering cap as a multiple of surrounding room light
-/// (`LARP_AMBIENT_AIR`, default `0.6`; `0` disables).
+/// (`LARP_AMBIENT_AIR`, default `0.5`; `0` disables).
 fn air() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| parse_air(std::env::var("LARP_AMBIENT_AIR").ok().as_deref()))
+}
+
+fn parse_alpha(value: Option<&str>) -> f32 {
+    match value {
+        None => ALPHA_DEFAULT,
+        Some(raw) => raw
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0),
+    }
+}
+
+/// Indoor spatial-alpha volume cap as a multiple of surrounding room light
+/// (`LARP_AMBIENT_ALPHA`, default `0.5`; `0` disables).
+fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_alpha(std::env::var("LARP_AMBIENT_ALPHA").ok().as_deref()))
 }
 
 /// Clock-based frame delta in milliseconds so walking into a dark room snaps
@@ -383,10 +411,9 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-    float far = float(at.z) / float(d);
     float room_luma = dot(cells[CELLS].rgb, LUMA);
     float local_luma = dot(seen_there, LUMA);
-    float base_luma = lerp(min(room_luma, local_luma), local_luma, far);
+    float base_luma = min(min(room_luma, local_luma), 1.5);
     float cap = air * base_luma;
     float4 orig = scattered[at];
     float3 c = orig.rgb;
@@ -395,7 +422,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
         return;
     }
     c = max(c, 0.0);
-    if (is_probe_garbage(c)) {
+    if (first == 0u && is_probe_garbage(c)) {
         scattered[at] = float4(0.0, 0.0, 0.0, orig.a);
         return;
     }
@@ -415,11 +442,20 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
+    if (first != 0u) {
+        float3 fill = max(cells[CELLS].rgb * level, 0.0);
+        reflected[at.xy] = any(isnan(fill)) || any(isinf(fill)) ? 0.0 : fill;
+        return;
+    }
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
     float3 c = seen(p, size);
-    // Nothing is reflected by the sky.
-    if (c.z >= 999.0) return;
+    // Replace sky/missing-depth pixels cleanly rather than leaving stale title probe garbage on glass.
+    if (c.z >= 999.0) {
+        float3 fill = max(cells[CELLS].rgb * level, 0.0);
+        reflected[at.xy] = any(isnan(fill)) || any(isinf(fill)) ? 0.0 : fill;
+        return;
+    }
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
@@ -446,16 +482,10 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     float3 found = all + 1.6 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
-    found = clamp(found, 0.1 * all, 2.5 * all);
+    found = clamp(found, 0.1 * all, 2.2 * all);
     float3 room_light = min(cells[CELLS].rgb, max(found, 0.0));
     found = lerp(found, room_light, 0.2) * level;
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    float cap = max(dot(found, LUMA) * min(most, 1.25), 1e-6);
-    float3 was = max(reflected[at.xy], 0.0);
-    if (is_probe_garbage(was)) was = found;
-    float has = dot(was, LUMA);
-    if (has > cap && has > 1e-6) was *= (cap / has);
-    reflected[at.xy] = was;
+    reflected[at.xy] = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
 }
 #endif
 
@@ -511,7 +541,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
             range_w *= smoothstep(1.0, 0.0, depth_jump);
             sum += max(over, 0.0) * rsqrt(vv + 1e-6) * range_w;
         }
-        open = lerp(0.25, 1.0, saturate(1.0 - strength * 1.4 * sum / N));
+        open = lerp(0.55, 1.0, saturate(1.0 - strength * 1.4 * sum / N));
     }
     float3 found;
     if (constant > 0.0) {
@@ -538,15 +568,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.15 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
-    found = clamp(found, 0.25 * all, 2.2 * all);
+    found = clamp(found, 0.35 * all, 1.8 * all);
     float3 room_light = min(cells[CELLS].rgb, max(found, 0.0));
     found = lerp(found, room_light, 0.22) * level * open;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     if (is_probe_garbage(was)) was = 0.0;
-    float top = max(dot(found, LUMA) * most, 1e-6);
-    float has = dot(was, LUMA);
-    was *= min(1.0, top / max(has, 1e-6));
+    was = min(was, found * most);
     light[p] = pack(max(was, found));
 }
 #endif
@@ -715,8 +743,8 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
     };
     let (level, constant) = match (set(), role) {
         (Set::Off, _) => return false,
-        // Reflections and air clamp only of the estimate.
-        (Set::Constant(_), Role::Miss | Role::Radiance | Role::Air) => return false,
+        // Reflections, air clamp, and alpha clamp only of the estimate.
+        (Set::Constant(_), Role::Miss | Role::Radiance | Role::Air | Role::Alpha) => return false,
         (Set::Estimate(_), Role::Miss) => (REFLECTED, 0.0f32),
         (Set::Estimate(level), _) => (level, 0.0f32),
         (Set::Constant(level), _) => (0.0, level),
@@ -726,6 +754,9 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
     if role == Role::Air && (!kept || !gathered || constant > 0.0 || air() == 0.0) {
         return false;
     }
+    if role == Role::Alpha && (!kept || !gathered || constant > 0.0 || alpha() == 0.0) {
+        return false;
+    }
     // The estimate needs a frame's light kept first.
     if role != Role::Radiance && constant == 0.0 && !kept {
         return false;
@@ -733,14 +764,15 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
     // SAFETY: live resources.
     let (of, seen) = unsafe { (image.GetDesc(), depth.map(|d| d.GetDesc())) };
     let depth_format = match (role, &seen) {
-        (Role::Radiance | Role::Air, _) => None,
+        (Role::Radiance | Role::Air | Role::Alpha, _) => None,
+        (Role::Miss, None) => None,
         (_, Some(d)) => match depth_read(d.Format) {
             Some(f) => Some(f),
             None => return false,
         },
         (_, None) => return false,
     };
-    static SAID: Mutex<[u32; 4]> = Mutex::new([0; 4]);
+    static SAID: Mutex<[u32; 5]> = Mutex::new([0; 5]);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         let said = &mut said[role as usize];
@@ -794,9 +826,14 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
     words[6] = size[0];
     words[7] = size[1];
     words[8] = follow.to_bits();
-    words[9] = 1.5f32.to_bits();
-    words[10] = u32::from(role == Role::Radiance && FIRST_MEAN.swap(false, Ordering::Relaxed));
-    words[11] = air().to_bits();
+    words[9] = 1.25f32.to_bits();
+    words[10] = match role {
+        Role::Radiance => u32::from(FIRST_MEAN.swap(false, Ordering::Relaxed)),
+        Role::Miss => u32::from(depth.is_none()),
+        Role::Alpha => 1,
+        Role::Resolve | Role::Air => 0,
+    };
+    words[11] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[12] = 3.0f32.to_bits();
     list.keep(&pass.views);
     list.keep(&pass.cells);
@@ -832,7 +869,7 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
                 run_buf(&pass.mean, 1, 1, 1, &pass.cells);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => {
+            Role::Air | Role::Alpha => {
                 run(&pass.air, of.Width.div_ceil(8) as u32, of.Height.div_ceil(8), u32::from(of.DepthOrArraySize).div_ceil(2));
             }
             Role::Resolve => {
@@ -846,8 +883,8 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
             Role::Miss => {
                 // The resolve's points of the frame before (its light only:
                 // the depth read is this frame's); gathered here only until
-                // the resolve has gathered them once.
-                if !gathered {
+                // the resolve has gathered them once (skipped in depth-free mode).
+                if !gathered && depth.is_some() {
                     run_buf(&pass.place, 4, 5, 1, &pass.cells);
                     run_buf(&pass.gather, 12, 7, 1, &pass.points);
                 }
@@ -876,6 +913,10 @@ mod tests {
         assert_eq!(parse_air(Some("0")), 0.0);
         assert_eq!(parse_air(Some("0.5")), 0.5);
         assert_eq!(parse_air(Some("nan")), 0.0);
+        assert_eq!(parse_alpha(None), ALPHA_DEFAULT);
+        assert_eq!(parse_alpha(Some("0")), 0.0);
+        assert_eq!(parse_alpha(Some("0.4")), 0.4);
+        assert_eq!(parse_alpha(Some("nan")), 0.0);
     }
 
     #[test]
@@ -891,6 +932,7 @@ mod tests {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"..CS_AccumulateLocalLightInscatteringVolume_1234abcd.."), Some(Role::Air));
+        assert_eq!(role(b"..CS_SpatialFilterAlpha_1234abcd.."), Some(Role::Alpha));
         assert_eq!(role(b"CS_TemporalResolve"), None);
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
@@ -1104,20 +1146,30 @@ mod tests {
             list.Dispatch(8, 8, 1);
             uav_barrier(&list);
 
-            // 3. Role::Miss -> reflect_light
+            // 3. Role::Miss -> reflect_light (with depth & depth-free MISS_ALPHA fill)
             let t2 = record_pair(2, Some(&depth), DXGI_FORMAT_R32_FLOAT, &rad, RADIANCE_FORMAT, None);
             bind_roots(&list, &pass, &words, t2);
             list.SetPipelineState(&pass.reflect);
             list.Dispatch(8, 8, 1);
             uav_barrier(&list);
 
-            // 4. Role::Air -> clear_air (R11G11B10_FLOAT & R16G16B16A16_FLOAT)
+            words[10] = 1;
+            let t2b = record_pair(5, None, DXGI_FORMAT_R32_FLOAT, &rad, RADIANCE_FORMAT, None);
+            bind_roots(&list, &pass, &words, t2b);
+            list.SetPipelineState(&pass.reflect);
+            list.Dispatch(8, 8, 1);
+            uav_barrier(&list);
+            words[10] = 0;
+
+            // 4. Role::Air & Role::Alpha -> clear_air (R11G11B10_FLOAT & R16G16B16A16_FLOAT)
             let t3 = record_pair(3, None, DXGI_FORMAT_R32_FLOAT, &air11, AIR_FORMAT, Some(8));
             bind_roots(&list, &pass, &words, t3);
             list.SetPipelineState(&pass.air);
             list.Dispatch(2, 2, 4);
             uav_barrier(&list);
 
+            words[10] = 1;
+            words[11] = ALPHA_DEFAULT.to_bits();
             let t4 = record_pair(4, None, DXGI_FORMAT_R32_FLOAT, &air16, DXGI_FORMAT_R16G16B16A16_FLOAT, Some(8));
             bind_roots(&list, &pass, &words, t4);
             list.SetPipelineState(&pass.air);

@@ -349,6 +349,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
         },
+        Target::FrameGenHud => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" | "over" | "over hud" | "full" => Some(0.0),
+            "1" | "on" | "true" | "yes" | "under" | "under hud" | "hudless" => Some(1.0),
+            _ => None,
+        },
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -396,6 +401,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::FrameGenHud => larp_gpu::dlssfg::ask_hudless(value.is_none_or(|v| v >= 0.5)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
         // [`screen_effect_kept`].
@@ -448,6 +454,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "under hud" => Some("menu.choice.under_hud"),
+        "over hud" => Some("menu.choice.over_hud"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
@@ -464,6 +472,7 @@ fn ours_status(target: Target) -> String {
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+        Target::FrameGenHud => String::new(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
@@ -537,7 +546,7 @@ const NO_RT_DEFAULTS: &[(&str, f64)] = &[
     ("shadow_soft_shadows", 0.0),                     // low (fixes blocky 16x16 wall/building shadow tiles + boosts FPS)
     ("directional_screen_space_shadow_quality", 0.0), // 0 (off; fast crease AO handles contact shadows)
     ("world_height_shadow_quality", 0.0),             // 0 (off)
-    ("local_shadow_quality", 1.0),                    // medium (better indoor lamp shadows now that 2D atlases are never skipped)
+    ("local_shadow_quality", 0.0),                    // low (headlights/lamps keep shadows at low cost; avoids 8 FPS shop collapse)
     ("shadow_alpha_shadow_quality", 0.0),             // low
     ("shadow_alpha_tinted_shadows", 0.0),             // off
     ("shadow_grass_shadows", 0.0),                    // off
@@ -1171,6 +1180,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenHud
             | Target::TextureDetail
             | Target::ScreenEffect(_)
             | Target::NvapiCvv
@@ -1221,6 +1231,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenHud
             | Target::TextureDetail
             | Target::ScreenEffect(_)
             | Target::NvapiCvv

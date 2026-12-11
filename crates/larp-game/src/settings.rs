@@ -48,6 +48,8 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// Whether frame generation runs under the game HUD (`1`, clean UI) or over it (`0`, full frame).
+    FrameGenHud,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -109,6 +111,7 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FrameGenHud => Some("under hud"),
             Target::TextureDetail => Some("full"),
             Target::ScreenEffect(_) => Some("on"),
             Target::NvapiCvv => Some("off"),
@@ -132,6 +135,7 @@ impl Target {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenHud
             | Target::TextureDetail
             | Target::ScreenEffect(_)
             | Target::NvapiCvv
@@ -485,6 +489,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "frame_gen_hud",
+        page: Page::Picture,
+        label: "Frame generation HUD",
+        about: "Whether frame generation excludes the game HUD (Under HUD: clean UI) or interpolates the full frame including the HUD (Over HUD: lower copy cost on single-plane output).",
+        target: Target::FrameGenHud,
+        choices: &[c("under hud", 1.0), c("over hud", 0.0)],
+        when: When::Now,
+        env: Some("LARP_FG_HUDLESS"),
     },
     Setting {
         key: "reflex",

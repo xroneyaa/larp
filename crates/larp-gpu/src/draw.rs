@@ -4754,12 +4754,13 @@ impl State {
     /// tables at the places Victory found them, else by format and size.
     /// Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, AIR_FORMAT, DEPTH, LIGHT, LIGHT_CB, LIGHT_FORMAT, MISS_DEPTH, MISS_LIGHT, RADIANCE, RADIANCE_FORMAT, Role};
+        use crate::ambient::{ALPHA, ALPHA_FORMAT, AIR, AIR_FORMAT, DEPTH, LIGHT, LIGHT_CB, LIGHT_FORMAT, MISS_DEPTH, MISS_LIGHT, RADIANCE, RADIANCE_FORMAT, Role};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
         // Which surfaces the miss program's rays are of (its first root
         // constant): only opaque ones and the alpha layer's.
+        let mut miss_alpha = false;
         if role == Role::Miss {
             let roots = self.roots_ref(true);
             let layer = t
@@ -4773,8 +4774,9 @@ impl State {
             if !matches!(layer, Some(crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)) {
                 return false;
             }
+            miss_alpha = layer == Some(crate::ambient::MISS_ALPHA);
         }
-        let want_3d = role == Role::Air;
+        let want_3d = matches!(role, Role::Air | Role::Alpha);
         let roots = self.roots_ref(true);
         let entry = |(slot, offset): (u8, u32)| -> Option<(ID3D12Resource, D3D12_RESOURCE_DESC)> {
             let Some(&Root::Table(table)) = roots.get(usize::from(slot)) else {
@@ -4824,19 +4826,20 @@ impl State {
             Role::Radiance => (&[RADIANCE], RADIANCE_FORMAT),
             Role::Miss => (&[MISS_LIGHT], RADIANCE_FORMAT),
             Role::Air => (&[AIR], AIR_FORMAT),
+            Role::Alpha => (&[ALPHA], ALPHA_FORMAT),
         };
         let Some((image, of)) = find(ResourceType::Uav, places, &|d| {
             d.Format == format
                 || (role == Role::Resolve
                     && d.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS)
-                || (role == Role::Air
+                || (matches!(role, Role::Air | Role::Alpha)
                     && d.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT)
         }) else {
             once!(?role, program = %p.name, "no stand-in for the indirect light: no image of its format in the program's tables");
             return false;
         };
         let depth = match role {
-            Role::Radiance | Role::Air => None,
+            Role::Radiance | Role::Air | Role::Alpha => None,
             Role::Resolve => {
                 let fits = |d: &D3D12_RESOURCE_DESC| {
                     crate::ambient::depth_read(d.Format).is_some() && (d.Width, d.Height) == (of.Width, of.Height)
@@ -4848,39 +4851,53 @@ impl State {
                 Some(depth)
             }
             Role::Miss => {
-                use windows::Win32::Graphics::Dxgi::Common::{
-                    DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
-                    DXGI_FORMAT_R32G8X24_TYPELESS,
-                };
-                // The picture's 32-bit depth: twice the rays' image each way.
-                let fits = |d: &D3D12_RESOURCE_DESC| {
-                    matches!(
-                        crate::ambient::depth_read(d.Format),
-                        Some(DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
-                    ) && d.Width.abs_diff(of.Width * 2) <= 1
-                        && u64::from(d.Height).abs_diff(u64::from(of.Height) * 2) <= 1
-                };
-                // In cutscenes the program's own places hold no depth of the
-                // picture; it is still in the frame's table, at a place this
-                // program does not read (Victory, capture haze2: place 752 of
-                // table 0). The depth-stencil target's plane first.
-                let in_frame = || {
-                    let mut plain = None;
-                    for offset in (0..1600u32).step_by(8) {
-                        if let Some((r, d)) = entry((0, offset)).filter(|(_, d)| fits(d)) {
-                            if matches!(d.Format, DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
-                                return Some((r, d));
-                            }
-                            plain.get_or_insert((r, d));
+                if miss_alpha {
+                    // Alpha-layer reflections (car windshields, shop windows) use the opaque depth
+                    // behind the glass or fail to find one: overwrite cleanly with room radiance.
+                    None
+                } else {
+                    use windows::Win32::Graphics::Dxgi::Common::{
+                        DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+                        DXGI_FORMAT_R32G8X24_TYPELESS,
+                    };
+                    // The picture's 32-bit depth: twice the rays' image each way.
+                    let fits = |d: &D3D12_RESOURCE_DESC| {
+                        matches!(
+                            crate::ambient::depth_read(d.Format),
+                            Some(DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+                        ) && d.Width.abs_diff(of.Width * 2) <= 1
+                            && u64::from(d.Height).abs_diff(u64::from(of.Height) * 2) <= 1
+                    };
+                    // Cache the fallback table-0 offset across frames to avoid 200 table scans per call.
+                    static LAST_MISS_DEPTH_OFF: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(u32::MAX);
+                    let in_frame = || {
+                        let cached = LAST_MISS_DEPTH_OFF.load(Ordering::Relaxed);
+                        if cached != u32::MAX
+                            && let Some((r, d)) = entry((0, cached)).filter(|(_, d)| fits(d))
+                        {
+                            return Some((r, d));
                         }
-                    }
-                    plain
-                };
-                let Some((depth, _)) = find(ResourceType::Srv, &[MISS_DEPTH], &fits).or_else(in_frame) else {
-                    once!(?role, program = %p.name, "no stand-in for reflections: no depth of the picture's size");
-                    return false;
-                };
-                Some(depth)
+                        let mut plain: Option<(u32, ID3D12Resource, D3D12_RESOURCE_DESC)> = None;
+                        for offset in (0..1600u32).step_by(8) {
+                            if let Some((r, d)) = entry((0, offset)).filter(|(_, d)| fits(d)) {
+                                if matches!(d.Format, DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
+                                    LAST_MISS_DEPTH_OFF.store(offset, Ordering::Relaxed);
+                                    return Some((r, d));
+                                }
+                                if plain.is_none() {
+                                    plain = Some((offset, r, d));
+                                }
+                            }
+                        }
+                        plain.map(|(off, r, d)| {
+                            LAST_MISS_DEPTH_OFF.store(off, Ordering::Relaxed);
+                            (r, d)
+                        })
+                    };
+                    // If no matching depth is found (e.g. cutscenes), fall back to depth-free fill.
+                    find(ResourceType::Srv, &[MISS_DEPTH], &fits).or_else(in_frame).map(|(d, _)| d)
+                }
             }
         };
         crate::ambient::after(list, role, &image, depth.as_ref())
@@ -5681,17 +5698,13 @@ impl State {
         let Some(vp) = self.viewports.first() else {
             return false;
         };
-        // Only filter the vertical 1x4 sun-cascade strip (`h >= 3*w`, full-width square cell
-        // at TopLeftX == 0), so 2D packed indoor local-light shadow atlases are never skipped.
-        if w == 0
-            || !(vp.Width >= 1.0 && vp.Width == vp.Height)
-            || h < w.saturating_mul(3)
-            || (vp.Width - w as f32).abs() >= 2.0
-            || vp.TopLeftX >= 1.0
-        {
+        if w == 0 || !(vp.Width >= 1.0 && vp.Width == vp.Height) || (w as f32) < vp.Width * 1.5 && (h as f32) < vp.Height * 1.5 {
             return false;
         }
-        let cell = (vp.TopLeftY / vp.Height).round().max(0.0) as u32;
+        let cols = ((w as f32 / vp.Width).round() as u32).max(1);
+        let cell = ((vp.TopLeftY / vp.Height).round().max(0.0) as u32)
+            .saturating_mul(cols)
+            .saturating_add((vp.TopLeftX / vp.Width).round().max(0.0) as u32);
         if cell < keep {
             return false;
         }
@@ -8109,7 +8122,7 @@ impl State {
         // The stand-in for reflections after the program that gives rays
         // that found nothing the sky (`crate::ambient`, `Role::Miss`).
         if kind == DISPATCH
-            && let Some(role @ (crate::ambient::Role::Miss | crate::ambient::Role::Air)) =
+            && let Some(role @ (crate::ambient::Role::Miss | crate::ambient::Role::Air | crate::ambient::Role::Alpha)) =
                 p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, &p, role)

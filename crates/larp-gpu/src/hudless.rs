@@ -37,25 +37,51 @@ use crate::pipeline::host::HostPipeline;
 /// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
-/// Whether draws are looked at for the colour without the interface:
-/// frame generation is on (`crate::dlssfg`), and the capture has not been
-/// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
-/// detection ever misbehaves on a machine: frame generation then works
-/// exactly as it did before this capture existed).
-#[inline]
-pub(crate) fn wanted() -> bool {
-    static OFF: AtomicBool = AtomicBool::new(false);
-    static CHECKED: AtomicBool = AtomicBool::new(false);
-    if !CHECKED.load(Ordering::Relaxed) {
-        let off = std::env::var("LARP_FG_HUDLESS")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
-        OFF.store(off, Ordering::Relaxed);
-        CHECKED.store(true, Ordering::Relaxed);
-        if off {
-            tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
+/// Whether frame generation captures HUD-less frames (live-configurable via
+/// `settings.rs` `frame_gen_hud` or `LARP_FG_HUDLESS`).
+static ENABLED: AtomicBool = AtomicBool::new(true);
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+fn init_from_env() {
+    if !INITIALIZED.swap(true, Ordering::AcqRel) {
+        let on = !std::env::var("LARP_FG_HUDLESS").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no" | "over" | "over hud" | "full"
+            )
+        });
+        ENABLED.store(on, Ordering::Release);
+        if !on {
+            tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off (Over HUD mode)");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+}
+
+/// Switches HUD-less capture on (`true` = Under HUD / clean UI) or off
+/// (`false` = Over HUD / interpolate full frame), live at the next frame.
+pub(crate) fn set_enabled(on: bool) {
+    INITIALIZED.store(true, Ordering::Release);
+    let was = ENABLED.swap(on, Ordering::AcqRel);
+    if was != on {
+        tracing::info!(under_hud = on, "hudless: mode updated");
+    }
+}
+
+/// Whether HUD-less capture is currently enabled.
+#[inline]
+pub(crate) fn enabled() -> bool {
+    if !INITIALIZED.load(Ordering::Acquire) {
+        init_from_env();
+    }
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// Whether draws are looked at for the colour without the interface:
+/// frame generation is on (`crate::dlssfg`), and `frame_gen_hud` / `LARP_FG_HUDLESS`
+/// is enabled (Under HUD mode).
+#[inline]
+pub(crate) fn wanted() -> bool {
+    enabled() && crate::dlssfg::generated_each() != 0
 }
 
 /// The host textures of the last presents (their addresses): the textures

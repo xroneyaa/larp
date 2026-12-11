@@ -1,7 +1,12 @@
 {
   "tag": "ru",
   "name": "Русский",
-  "aliases": ["ru-RU", "ru-BY", "ru-KZ", "ru-UA"],
+  "aliases": [
+    "ru-RU",
+    "ru-BY",
+    "ru-KZ",
+    "ru-UA"
+  ],
   "messages": {
     "advisor.nv_heap_fix": "[советник] Исправьте 1 раз в PowerShell от администратора: {0}",
     "advisor.nv_heap_warn": "[советник] Shader heap NVIDIA стоит на 512 МиБ по умолчанию (может вызвать вылет 0x887A0005 Device Lost).",
@@ -198,11 +203,13 @@
     "menu.choice.native": "натив",
     "menu.choice.off": "выкл",
     "menu.choice.on": "вкл",
+    "menu.choice.over_hud": "поверх HUD (весь кадр)",
     "menu.choice.performance": "производ.",
     "menu.choice.quality": "качество",
     "menu.choice.ultra": "ультра",
     "menu.choice.ultra_performance": "ультра произв.",
     "menu.choice.ultra_quality": "ультра кач.",
+    "menu.choice.under_hud": "под HUD (чистый интерфейс)",
     "menu.default.dlss_or_fsr": "DLSS на NVIDIA, иначе FSR",
     "menu.effect.env": "Задано переменной {0}={1}; значение из файла не используется.",
     "menu.effect.now": "Применяется сразу.",
@@ -277,6 +284,8 @@
     "setting.exposure.label": "Экспозиция (EV)",
     "setting.first_person.about": "Вид от первого лица пешком и в авто (встроен в игру, но без штатной кнопки). Также переключается по F7. Только билд 1.0.2.1.",
     "setting.first_person.label": "Вид от 1-го лица",
+    "setting.frame_gen_hud.about": "Генерация кадров под HUD игры (чистый интерфейс, небольшое копирование) или поверх HUD по всему кадру (меньше нагрузка при однослойном выводе).",
+    "setting.frame_gen_hud.label": "Frame generation и HUD",
     "setting.frame_generation.about": "Дополнительные кадры между реальными: от 1 до 5 на каждый кадр (от 2x до 6x; FSR и DittoSR делают 1). Требует DLSS, FSR или DittoSR.",
     "setting.frame_generation.label": "Генерация кадров",
     "setting.frame_generator.about": "Чем генерировать кадры: NVIDIA DLSS FG, AMD FSR, MVFG (встроенный, любая карта, до 6x) или DittoSR (frame_gen=1 в ini). Работает с любым апскейлером.",
