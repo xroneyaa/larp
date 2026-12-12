@@ -5891,10 +5891,16 @@ impl State {
     /// After an emulated mesh dispatch: the next bind sets its root signature and pipeline
     /// again, and the title's topology is the list's again.
     fn emulated_done(&mut self, list: &HostList) {
+        self.emulated_done_with(|topology| emit_topology(list, topology));
+    }
+
+    fn emulated_done_with(&mut self, restore_topology: impl FnOnce(u32)) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         if self.topology_set {
-            self.set_topology(list, self.topology);
+            // Mesh emulation bound TRIANGLELIST directly, without changing
+            // the title-side cache. Bypass that cache to restore the host.
+            restore_topology(self.topology);
         }
     }
 
@@ -9010,6 +9016,25 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_completion_restores_topology_without_title_cache_deduplication() {
+        let mut state = State::default();
+        assert!(state.cache_topology(2)); // The title selected line lists.
+        state.host_pipeline = 123;
+        state.host_roots = [456, 789];
+        let mut host_topology = 4; // The unpack draw bound triangles directly.
+        let mut restored = 0;
+        state.emulated_done_with(|topology| {
+            restored += 1;
+            host_topology = topology;
+        });
+        assert_eq!((host_topology, restored), (2, 1));
+        assert_eq!(state.host_pipeline, 0);
+        assert_eq!(state.host_roots, [0; 2]);
+        assert!(!state.cache_topology(2)); // Safe only because host was restored.
+        State::default().emulated_done_with(|_| panic!("no title topology was selected"));
+    }
 
     /// Only full-width vertical strip cells may be omitted. In test9 the
     /// generic row-major classifier also discarded packed indoor lamp cells.
