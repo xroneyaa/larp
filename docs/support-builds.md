@@ -49,7 +49,7 @@ For an initial report, use the same scene, save, camera, resolution and settings
 
 Logs can include personal and game paths. Review before sharing. `bin\larp.exe zip-logs` includes support `.txt` files and applies its existing path redaction, but review the resulting ZIP too. Nothing is uploaded automatically.
 
-Switching executables can trigger a warm-manifest rescan because it includes the executable identity. This is not a shader translation or driver-scoped pipeline-blob invalidation; keep existing caches.
+Switching executables can trigger a warm-manifest rescan because it includes the executable identity. The `support-log` feature itself does not invalidate translated shaders or driver-scoped pipeline blobs; keep existing caches. A release can independently contain translator changes: **test13 has Cache: FULL relative to test12**, so full preparation is expected in both ordinary and support flavors. See [the test13 evidence](non-rt-test13.md).
 
 ## Fork publication channels
 
