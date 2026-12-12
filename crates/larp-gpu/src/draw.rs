@@ -1878,8 +1878,33 @@ fn log_resolve_descriptors_once(
             }),
         }
     }
+    // Observation only: these CPU bytes can differ from constants copied or
+    // produced later on the GPU. Never use this sample to select a render UAV.
+    let main_cbv = program
+        .contains("34fb51b8a0312e82")
+        .then(|| roots.get(1))
+        .flatten()
+        .and_then(|root| match *root {
+            Root::Table(table) => crate::descriptor::view(table.checked_add(896)?),
+            _ => None,
+        })
+        .and_then(|view| match view {
+            View::Constant(address, size) => Some((address, size)),
+            _ => None,
+        });
+    let pack_flag_cpu_observed = main_cbv.and_then(|(address, size)| {
+        if size < 48 {
+            return None;
+        }
+        let from = address.checked_add(44)?;
+        let mut bytes = [0u8; 4];
+        crate::host::read_title(from as *const u8, &mut bytes).then(|| u32::from_le_bytes(bytes))
+    });
     tracing::info!(
         program,
+        main_cbv_bytes = ?main_cbv.map(|(_, size)| size),
+        pack_flag_cpu_observed = ?pack_flag_cpu_observed,
+        pack_flag_scope = "CPU observation only, not GPU execution proof",
         uav = ?selected_uav.map(|(at, d, vf)| (at, d.Format.0, vf.map_or(0, |f| f.0), d.Width, d.Height)),
         depth = ?selected_depth.map(|(at, d)| (at, d.Format.0, d.Width, d.Height)),
         slots = %slots,
