@@ -1,35 +1,74 @@
 # LarpCity (`larp`) — Non-RT / Pascal Fork (`xroneyaa/larp`)
 
-> **Non-RT / GTX 1060 6GB (Pascal) Fork** of [`larpcity/larp`](https://github.com/larpcity/larp) (`GPL-3.0-or-later`) — **`v1.3.0-no-rt-test9` (Cache: NONE from `test8`)**.
->
-> > **NOTE (`Cache: NONE` from `test8`):** Upgrading from **`v1.3.0-no-rt-test8`** keeps your existing `Larp\cache\` and `bin\shader-replace\` intact (only `bin\larp.exe` changed). If upgrading from `test7` or earlier, still delete the old `Larp\bin\shader-replace\` folder, extract the fresh one, and clear `Larp\cache\` once!
-> >
-> > **What changed in `test9` (Indoor Glare, Glass Reflections, Character Shadow Halo, Indoor FPS & FrameGen HUD Mode):**
-> > - **Indoor Glare & Volumetric Haze Fixed (`ambient.rs` / `draw.rs`):** Added **`Role::Alpha`** (`CS_SpatialFilterAlpha` at `(1, 24)`, `LARP_AMBIENT_ALPHA=0.5`) to clamp sky-bright transparent/haze volumes indoors, capped `clear_air()` `base_luma` to `min(min(room_luma, local_luma), 1.5)` so ceiling lamps no longer flood shops with white glare, and tightened defaults (`SHARE=0.65`, `REFLECTED=0.45`, `AIR_DEFAULT=0.5`, `ALPHA_DEFAULT=0.5`).
-> > - **Car Windshields & Store Glass Reflections Fixed (`ambient.rs` / `draw.rs`):** Removed `reflected` probe-garbage retention (now unconditionally overwrites `reflected[at.xy]` with clean room estimate), added depth-free fill for `MISS_ALPHA = 1` and sky/missing-depth pixels (`c.z >= 999.0`), eliminating neon green/magenta/white windshield stripes and orange/white shop window blotches (plus cached `LAST_MISS_DEPTH_OFF`).
-> > - **Character Shadow Halo & Grey/Blue/Green Skin Fixed (`ambient.rs`):** Restored `raise()` crease AO floor from `0.25` to `0.55`, softened directional SH clamp (`0.35..1.8 * all`), lowered probe cap `most` to `1.25`, and switched `raise()` probe clamping from scalar luma to **per-channel** `min(was, found * most)`, removing Jason's silver rim halo in outdoor shadows and the green/grey tint indoors.
-> > - **Indoor FPS Recovery (`draw.rs` / `settings.rs`):** Reverted `local_shadow_quality = 0.0` (`low`) and restored 2D local-light shadow atlas capping (`far_shadow_mesh()` keeps cells `0` and `1` for sun cascades and primary indoor lights while preventing 10–20 shop lights from collapsing FPS to 8 FPS).
-> > - **Live `Frame generation HUD` Setting (`F10` / `settings.ini` / `LARP_FG_HUDLESS`):** Added **`frame_gen_hud`** (`under hud` / `over hud`) across `F10` (`Picture` / `Frames`), `settings.ini`, all 11 locale catalogs, and all Frame Generation backends (`DLSS-G`, `FSR-FG`, `DittoSR`, and **`MVFG`** — now wired to `hudless` + `mvfg::interface()` in `dlssfg.rs`), with instant temporal history reset on live toggle. (Credits: [`larpcity/larp`](https://github.com/larpcity/larp), [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka), `cgz12345/larp-nomesh-patch`, `nogueiraaaabb/aura`, `balci3/Vice-Pascal`, `paulotoddy234-coder`, `Carl-Llewellyn` — all under `GPL-3.0-or-later`.)
->
-> This fork enables launching and playing smoothly on GPUs without hardware Ray Tracing (RT cores) or Mesh Shaders — specifically targeting **NVIDIA GeForce GTX 1060 6GB (Pascal)**, other GTX 10-series / GTX 16-series cards, and DXR Tier 0.0 / 1.0 GPUs:
-> - **Close-Up Vehicle FPS & Fullscreen Pascal Shader Optimizations (`test5`):**
->   - **Clustered Deferred Main Lighting Replacements (PR `#2890`):** hand-written wave-agnostic SM 6.6 replacements for `1cd9bc634417a981` (standard PBR) and `78a7a69c077ecfdc` (sheen/fuzz PBR), cutting pixel shader time (~24%) and freeing 32–42 GPU registers when close-up cars, headlights, and geometry fill the screen.
->   - **Compact Structured Tiled Sun Shadows (PR `#5603`) + Atomic Tile Flags (`#710`):** shrinks `CS_ShadowRenderTiledCascades` (`191ecaed66eea3b1`) DXIL by ~76.5% with 19.3× fewer SSA PHIs and -86.2% branches while keeping bit-exact shadow accuracy.
->   - **Volumetric Atmosphere / Cloud Froxel Replacement (PR `#3511`):** wave-agnostic `0184869d6e47e5fa.compute.hlsl` removing `Int64` and `!dx.precise` register overhead.
->   - **RE-Verified Vehicle / Shadow Settings (PR `#3289`) & Close-Up Car Tuning (`NO_RT_DEFAULTS`):** automatically sets `vehicle_hd_count = 0`, `vehicle_lod_bias = -0.5` (`0.5×` vehicle LOD distance — avoiding showroom-grade close-up car poly/meshlet overload), `damage_models_enabled = off`, `local_shadow_quality = low`, `directional_screen_space_shadow_quality = 0.5`, `world_height_shadow_quality = 0.5`, `shadow_grass_shadows = off`, `pom_quality = low`, and `decal_quality = medium` on cards without inline RT — fixing severe FPS drops during close-up vehicle missions while keeping `test4`'s fixed water and full-cascade shadows.
->   - **Upstream CPU / D3D12 Submission Speedups:** lock-free `card_dirty` fast path + zero-alloc `WATCH_SCRATCH` (`b99238c`), thread-affine reset command allocators (`1a0ed80`), 25 ms `fence_wait_detour` timeout (`dc60746`), and stack-allocated FSR/DittoSR dispatch bookkeeping (PR `#3756`).
-> - **Red Water & Visual Bug Fixes (`test4`):**
->   - **Format-Scoped `#1818` `neutral_for()`:** restricts the `0x80` mid-grey 2D SRV stand-in strictly to RGBA/BGRA/BC1/BC2/BC3/BC5/BC7 color/normal formats so single-channel/float/mask SRVs (water masks, depth/absorption maps) stay zero-fallback instead of turning water red.
->   - **Water & Exposure Stability:** ports VODKA `#142` (`narrow_raw_loads` keeps base addresses intact to stop buffer/auto-exposure blowout), upstream PR `#3785` (`5e7cd6d3557a6c35.compute.hlsl` explicit LDS barriers + UINT UAVs), PR `#3531` (`0xcbf9b65f2249ba96` water culling & `0xbad01f53f53248e5` plane-shot idle LDS guards), and PR `#5653` (`LARP_ALIAS_SHARE=0/off/false/no` workaround parser).
-> - **Significantly Improved Shadows & Graphics Quality (`test4`):**
->   - Keeps **all sun-shadow cascades enabled by default** (`LARP_SKIP_SHADOW_MESH` defaults off; opt in with `LARP_SKIP_SHADOW_MESH=far` if extra FPS is needed), sets crisp 2048 CSM sun shadows + smooth `shadow_soft_shadows = medium` + `directional_screen_space_shadow_quality = 1`, and ports PR `#710` (`191ecaed66eea3b1` atomic shadow tile flags), PR `#4426` (`CS_MinMaxGenerateMipMaps` NVIDIA 1-texel-off shadow square fix), and PR `#3854` (`Rule::LanePairs` local-shadow classifier).
->   - Upgrades [`ambient.rs`](crates/larp-gpu/src/ambient.rs) grid (`48x27` / `120x68` / `N=8` SSAO) for cleaner indoor bounce lighting and contact occlusion while keeping green/cyan filters, PR `#4307` pooled-RT clearing, and `909d7b7af414d9e0` daylight phone screen fix.
->   - Restores core water quality/lighting/waves, lighting, decals, tree/LOD detail, and native `draw_scale` by default (removed `test3`'s overly aggressive visual downgrades) while retaining safe 6 GB Pascal gains (volumetrics, tessellation, hair/fur, `motion_blur`, `heat_haze`, `mirror_quality`, `particle_quality`, texture limits).
-> - **New 16:9 Sub-720p & Intermediate Resolutions (`test4`):** adds **`1600x900` (`900p`)**, **`1152x648` (`648p`)**, **`1024x576` (`580p` / `576p`)**, **`960x540` (`540p`)**, **`848x480` (`480p`)**, and **`640x360` (`360p`)** to `F10`, `settings.ini`, and `LARP_RESOLUTION`, with retail SDR mode-table + UI-pool patching so low resolutions stay sharp and do not snap back to `720p`/`1080p`.
-> - **VODKA DXIL Optimizer, D3D12 Pipeline Speedups & Live `F10` Tuning:** ported `skuza-oss/vodka` DXIL optimizer Sprints 1–8 + `FAST_FP`, 17 Pascal-safe SM 6.6 Wave32 replacement shaders (`shaders/replace/`), `drivercache`, `cullfirst`, `heaps` empty-spare trimming, Zero-GS `TOPO(19)` rect bypass, `ROOT_CACHE` / `DENY_*` / `DATA_STATIC`, FSR `45%`/`40%` (`0.45`/`0.4`) presets, `F10` live `draw_scale`/`crowd_density`/`traffic_density`, `F10 -> Screen Effects` (`postfx` + `heat_haze` + `aim_vignette` toggles + `LARP_LEAVE_OUT`), `LARP_PRELOAD_THREADS_MENU`, soft-shoulder exposure (`LARP_EXPOSURE_SOFT`), `< 10 GiB` stream-budget backoff (`#3746`), AVX2 BCPack (`#1881`), multi-thread detile (`#3635`), lock-free descriptor/heaps optimizations (`#3859`, `#4219`, `#3072`, `#4234`, `#5409`, `#3667`), and `MONITORX`/`MWAITX` (`#4581`).
-> - **Pascal Shader & Non-RT Foundation:** `SV_Barycentrics` geometry-shader fallback with `corner-0` copy (`#4740`–`#4744` by `Carl-Llewellyn`), compute Mesh Shader emulation + D3D12 barriers, automatic `rt_tlas_present_q = 0` + `no-bvh` (`LARP_RT_FALLBACK`) + native CSM shadows, DXR Tier 0.0 startup without exit code `78` (`#1918`), `CS_MaterialTilesInitial` barrier (`#4576`), `LARP_AMBIENT` screen-radiance lighting (`#3083`/`#3084`), and `<= 6 GiB` heap blocks (`#4574`).
->
-> **GTX 1060 6GB Quick Start (`test9`):** Extract official `larp-v1.3.0-windows-FULL.zip` first, extract `larp-v1.3.0-no-rt-test9-windows-UPDATE.zip` over `Larp\` (**if upgrading from `test8`, `Cache: NONE`** — keep `Larp\cache\`; **if upgrading from `test7` or earlier**, delete old `Larp\bin\shader-replace\` and clear `Larp\cache\` once!). Install VC++ 2015–2022 x64 Redistributable, run `configure.cmd` -> `series-s`, and launch via `series-s.cmd`. Choose `720p`, `580p` (`1024x576`), or `480p` (`848x480`) in `F10`/`settings.ini` + FSR (`bin\fsr\`), keep graphic/shadow settings on `default` in `settings.ini` so `test9` Pascal defaults apply automatically, toggle **Frame generation HUD** (`under hud` / `over hud`) live in `F10`, and optionally set `LARP_SKIP_SHADOW_MESH=0` (if you want distant sun shadow cascades at an FPS cost) or `LARP_ALIAS_SHARE=0` if water-edge fringes appear.
+Experimental compatibility-layer build for GTX 1060 6 GB and other cards without
+inline ray queries or native mesh shaders. Based on
+[`larpcity/larp`](https://github.com/larpcity/larp), GPL-3.0-or-later.
+
+## `v1.3.0-no-rt-test10` — low-resolution fallback, HUD composition and stability
+
+**Cache: NONE from test8/test9.** Keep existing shader and pipeline caches and
+`bin/shader-replace`. From test7 or earlier, remove the old `bin/shader-replace`
+folder before extracting the update and clear `cache` once (the test8 migration).
+Do not mix replacement packs from different forks.
+
+### Changes
+
+- **Low-resolution fallback:** the extra 16:9 SDR modes no longer force the
+  title's internal temporal scale to native. With the title's own upscaler they
+  preserve its stock two-thirds policy; PC FSR/DLSS/DittoSR still use the chosen
+  `upscaler_mode`. The existing two ultrawide native profiles are unchanged.
+  Added policy, exact UI-pool slack, settings round-trip and render-grid tests.
+- **480p diagnosis remains open:** `480p` maps to `848x480`; `580p` maps to
+  `1024x576`. Exit `-2147483645` is an assertion, not a unique failure signature.
+  This fixes a real low-resolution policy regression but is not proof that the
+  reported startup crash is resolved. See [crash reporting](docs/troubleshooting-and-crashes.md#reporting-a-480p--sub-720p-startup-crash).
+- **Frame generation HUD on Series S:** `frame_gen_hud = under hud` keeps separate
+  HUD planes outside interpolation; `over hud` now blends them into the input
+  before generation rather than always overlaying them afterward. Single-plane
+  Under HUD uses supported HUD-less capture. Live mode/plane-layout changes
+  reset history. Fixed an environment-initialization race. These changes target
+  the NGX/FSR/DittoSR/MVFG presenter, not Streamline's separate integration.
+- **Ambient synchronization:** restored ordering between reads of shared
+  lighting-estimate buffers and their later rewrites. Lighting defaults and
+  shadow-atlas policy from test9 are unchanged; no new brightness tuning.
+- **Empty buffer safety:** removed a test8 regression that expanded explicit
+  zero-element raw/structured UAVs into writable host-buffer remainder. Empty
+  views again stay null; positive and typed view clipping is unchanged.
+- **Descriptor allocation:** ported upstream #5930, finding free contiguous runs
+  that cross the search cursor instead of falsely reporting exhaustion.
+- **Recording-thread contention:** ported upstream #2697's per-thread lookup
+  caches and 64-way backing-map shards, using safe `Cell` slots. This removes
+  global read locks on warm lookups. Costs about 48 KiB of lazy TLS per recording
+  thread plus sharded-map overhead; this is not a measured GTX 1060 FPS claim.
+- **Warm-start reuse:** audio reverb, recording-thread count and FG HUD mode are
+  runtime-only manifest inputs; changing them no longer needlessly invalidates
+  the warm pipeline manifest. Shader/adapter/driver/PIX scoping is preserved.
+
+### Install and compare
+
+1. Start with the official full Windows package, then extract this update over
+   its `Larp` folder. Preserve saves and configuration.
+2. Use the Series S launcher and installed FSR runtime. Begin at 720p with FSR
+   Quality/Balanced; test `580p` or `480p` after saving a working configuration.
+3. Restart after changing output resolution. Leave graphics/shadow options at
+   `default` to use the fork's existing no-RT defaults.
+4. Compare the same saved scene with frame generation off first: the shop,
+   character in shadow, glass and a close-up vehicle. Report base FPS/frame time,
+   not only the generated-frame counter. Unit tests do not verify these scenes.
+5. If a run crashes, execute `bin\larp.exe zip-logs` from the `Larp` folder and
+   review the ZIP before sharing it. No assertion or driver timeout is disabled
+   by this update.
+
+**Verification limits:** no game installation is available on the build PC and
+no GTX 1060 in-game A/B was performed. Test9 introduced corrections for indoor
+haze, glass and character tint; their visual outcome still needs user testing.
+The pool tests validate an assumed surface layout, not every retail allocation
+branch; an upstream 360p trace shows that distinction matters. Full release
+verification results and hardware-test limitations are listed in the prerelease
+notes.
+
+Credits: LarpCity contributors, VODKA, Victory, Darner, and the upstream authors
+of #5930 and #2697. Source attribution is retained in code/history.
 
 ---
 
