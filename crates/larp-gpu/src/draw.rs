@@ -1708,6 +1708,32 @@ fn far_shadow_keep() -> Option<u32> {
     })
 }
 
+/// The cell of a full-width vertical sun-cascade strip. Packed 2D lamp
+/// atlases must not be mistaken for far sun cascades: omitting their cells
+/// removes indoor occluders. This recognizes only the existing strip shape.
+fn sun_strip_cell((width, height): (u32, u32), viewport: &D3D12_VIEWPORT) -> Option<u32> {
+    if width == 0
+        || !viewport.Width.is_finite()
+        || !viewport.Height.is_finite()
+        || !viewport.TopLeftX.is_finite()
+        || !viewport.TopLeftY.is_finite()
+        || viewport.Width < 1.0
+        || viewport.Width != viewport.Height
+        || height < width.saturating_mul(3)
+        || (viewport.Width - width as f32).abs() >= 2.0
+        || viewport.TopLeftX.abs() >= 1.0
+        || viewport.TopLeftY < 0.0
+        || viewport.TopLeftY + viewport.Height > height as f32 + 1.0
+    {
+        return None;
+    }
+    let row = viewport.TopLeftY / viewport.Height;
+    let cell = row.round();
+    // Only complete cells: a fractional viewport origin is not evidence of
+    // the sun's near-to-far strip and must not discard a draw.
+    ((row - cell).abs() <= 0.001).then_some(cell as u32)
+}
+
 /// The frame line's part for [`SHADOW_LEFT_OUT`], if any are left out.
 pub(crate) fn shadow_line(frames: f64) {
     let left_out = SHADOW_LEFT_OUT.swap(0, Ordering::Relaxed);
@@ -5683,28 +5709,21 @@ impl State {
 
     /// Whether this mesh draw goes to a far cascade of the sun's shadow
     /// atlas that `LARP_SKIP_SHADOW_MESH` leaves out (counted for the frame
-    /// line). A cascade is a square cell of a depth-only target larger than
-    /// the viewport (768x3072 at low quality: four cells one above the
-    /// other, near to far); a depth-only target the viewport fills (a
-    /// lamp's shadow, a slice of an array of them) is always drawn.
-    /// Darner-nomesh-patch's `LARP_SKIP_SHADOW_MESH`, with that last rule
-    /// added: theirs also read the slice of an array of lamps' shadows as
-    /// a cascade and left the third lamp's out.
+    /// line). Recognize only full-width square cells in a vertical strip
+    /// (768x3072 at low quality: four cells above each other, near to far).
+    /// Packed 2D lamp atlases and single lamp/array-slice targets are drawn.
+    /// This narrows Darner-nomesh-patch's `LARP_SKIP_SHADOW_MESH` classifier
+    /// so local lights are not mistaken for distant sun cascades.
     fn far_shadow_mesh(&self) -> bool {
         let Some(keep) = far_shadow_keep() else {
             return false;
         };
-        let (w, h) = self.depth_only_size;
         let Some(vp) = self.viewports.first() else {
             return false;
         };
-        if w == 0 || !(vp.Width >= 1.0 && vp.Width == vp.Height) || (w as f32) < vp.Width * 1.5 && (h as f32) < vp.Height * 1.5 {
+        let Some(cell) = sun_strip_cell(self.depth_only_size, vp) else {
             return false;
-        }
-        let cols = ((w as f32 / vp.Width).round() as u32).max(1);
-        let cell = ((vp.TopLeftY / vp.Height).round().max(0.0) as u32)
-            .saturating_mul(cols)
-            .saturating_add((vp.TopLeftX / vp.Width).round().max(0.0) as u32);
+        };
         if cell < keep {
             return false;
         }
@@ -8991,6 +9010,47 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only full-width vertical strip cells may be omitted. In test9 the
+    /// generic row-major classifier also discarded packed indoor lamp cells.
+    #[test]
+    fn sun_shadow_skip_preserves_packed_local_light_atlases() {
+        let viewport = |size: f32, x: f32, y: f32| D3D12_VIEWPORT {
+            Width: size, Height: size, TopLeftX: x, TopLeftY: y,
+            MinDepth: 0.0, MaxDepth: 1.0,
+        };
+        for cell in 0..4 {
+            let found = sun_strip_cell((768, 3072), &viewport(768.0, 0.0, cell as f32 * 768.0));
+            assert_eq!(found, Some(cell));
+            assert_eq!(found.is_some_and(|cell| cell >= 2), cell >= 2);
+        }
+        for size in [1536, 2048] {
+            let side = size as f32 / 2.0;
+            for (x, y) in [(0.0, 0.0), (side, 0.0), (0.0, side), (side, side)] {
+                assert_eq!(sun_strip_cell((size, size), &viewport(side, x, y)), None);
+            }
+            assert_eq!(sun_strip_cell((size, size), &viewport(size as f32, 0.0, 0.0)), None);
+        }
+        assert_eq!(sun_strip_cell((1024, 2048), &viewport(1024.0, 0.0, 1024.0)), None);
+    }
+
+    #[test]
+    fn sun_shadow_skip_refuses_partial_or_invalid_viewports() {
+        let valid = D3D12_VIEWPORT { Width: 768.0, Height: 768.0, MaxDepth: 1.0, ..Default::default() };
+        for bad in [
+            D3D12_VIEWPORT { Width: 0.0, ..valid },
+            D3D12_VIEWPORT { Width: f32::NAN, ..valid },
+            D3D12_VIEWPORT { Height: 767.0, ..valid },
+            D3D12_VIEWPORT { TopLeftX: 2.0, ..valid },
+            D3D12_VIEWPORT { TopLeftY: -1.0, ..valid },
+            D3D12_VIEWPORT { TopLeftY: 384.0, ..valid },
+            D3D12_VIEWPORT { TopLeftY: 3072.0, ..valid },
+            D3D12_VIEWPORT { TopLeftY: f32::INFINITY, ..valid },
+        ] {
+            assert_eq!(sun_strip_cell((768, 3072), &bad), None);
+        }
+        assert_eq!(sun_strip_cell((0, 0), &valid), None);
+    }
 
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
