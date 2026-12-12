@@ -138,41 +138,59 @@ pub fn run(
         return Ok(());
     }
 
-    // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
-    // and PC Keyboard key-cap prompts:
-    //   LARP_PROMPTS=auto (default), chosen once at start:
-    //     LARP_CONTROLS=mnk                      -> keyboard key caps
-    //     a DualSense/DS4 pad is connected       -> PlayStation prompts
-    //     LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
-    //     no controller at all                   -> keyboard key caps
-    //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
-    //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
-    //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    // On-screen prompts are immutable movies. Auto installs both alternate
+    // looks and follows real host input through a cheap atomic snapshot;
+    // forced styles retain the static path and do not add per-frame work.
     {
-        let style = match prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref()) {
-            PromptsAsked::Auto => auto_prompt_style(),
+        use larp_game::prompts::{Style, hook::Pick};
+        let asked = prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref());
+        let selected: Option<(Vec<Style>, Pick, bool, &str)> = match asked {
+            PromptsAsked::Auto => {
+                let initial = auto_prompt_style();
+                Some((
+                    vec![Style::KeyCaps, Style::PlayStation],
+                    Box::new(move || {
+                        prompt_style_now(
+                            PromptsAsked::Auto,
+                            larp_hle::modules::gameinput::last_input(),
+                            initial,
+                        )
+                    }),
+                    true,
+                    "Automatic live device prompts",
+                ))
+            }
             PromptsAsked::Xbox => None,
-            PromptsAsked::Forced(style) => Some(style),
+            PromptsAsked::Forced(style) => Some((
+                vec![style],
+                Box::new(move || Some(style)),
+                false,
+                match style {
+                    Style::KeyCaps => "Keyboard key caps",
+                    Style::PlayStation => "PlayStation symbols",
+                },
+            )),
         };
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
-            };
-            
-            if style == larp_game::prompts::Style::KeyCaps
+        if let Some((styles, pick, live, label)) = selected {
+            if styles.contains(&Style::KeyCaps)
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
             }
-            
             if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
+                // SAFETY: `build` is identified by the original executable
+                // hash, and no title thread has started. The class detour
+                // additionally checks its complete displaced instructions.
+                match unsafe {
+                    larp_game::prompts::hook::install(&image, b.key_prompts, styles, pick, live)
+                } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }
+            } else {
+                tracing::info!("prompts: unsupported executable, keeping the title's own pictures");
             }
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
@@ -729,7 +747,7 @@ mod loader_lock_tests {
 /// What `LARP_PROMPTS` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PromptsAsked {
-    /// `auto`, and unset, empty or unknown: chosen at start.
+    /// `auto`, and unset, empty or unknown: follows the last host input.
     Auto,
     /// `xbox`: the title's own prompts.
     Xbox,
@@ -759,10 +777,31 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
     }
 }
 
-/// The prompt style `LARP_PROMPTS=auto` picks, once at start: key caps when
-/// mouse & keyboard is asked for (`LARP_CONTROLS=mnk`) or no controller is
-/// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
-/// prompts (`None`).
+/// Maps the cheap last-host-input snapshot to a look. The initial choice
+/// is used only before input polling publishes its first snapshot: no device
+/// enumeration, environment lookup, allocation or lock occurs per UI frame.
+fn prompt_style_now(
+    asked: PromptsAsked,
+    last: Option<larp_hle::modules::gameinput::LastInput>,
+    initial: Option<larp_game::prompts::Style>,
+) -> Option<larp_game::prompts::Style> {
+    use larp_game::prompts::Style;
+    use larp_hle::modules::gameinput::LastInput;
+    match asked {
+        PromptsAsked::Xbox => None,
+        PromptsAsked::Forced(style) => Some(style),
+        PromptsAsked::Auto => match last {
+            Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
+            Some(LastInput::Pad) => None,
+            Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+            None => initial,
+        },
+    }
+}
+
+/// The initial prompt style `LARP_PROMPTS=auto` picks before input polling:
+/// key caps when mouse & keyboard is asked for or no controller is present,
+/// PlayStation for a DualSense/DS4, otherwise stock Xbox (`None`).
 fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     use larp_hle::modules::gameinput::{self, mouse::ControlsMode};
     let mode = gameinput::mouse::controls_mode();
@@ -809,10 +848,47 @@ fn pick_prompt_style(
 
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::{PromptsAsked, pick_prompt_style, prompts_asked};
+    use super::{PromptsAsked, pick_prompt_style, prompt_style_now, prompts_asked};
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
     use std::ffi::OsStr;
+
+    #[test]
+    fn live_prompts_follow_pad_keyboard_disconnect_and_reconnect() {
+        use larp_hle::modules::gameinput::LastInput::{KeyboardMouse, Pad, PlayStationPad};
+        // These are successive snapshots: no movie reload is needed.
+        for (input, expected) in [
+            (None, Some(Style::PlayStation)),
+            (Some(Pad), None),
+            (Some(KeyboardMouse), Some(Style::KeyCaps)),
+            (Some(PlayStationPad), Some(Style::PlayStation)),
+            // The host publishes KeyboardMouse when the last pad disconnects.
+            (Some(KeyboardMouse), Some(Style::KeyCaps)),
+            (Some(Pad), None),
+        ] {
+            assert_eq!(
+                prompt_style_now(PromptsAsked::Auto, input, Some(Style::PlayStation)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_prompt_styles_ignore_live_input_and_startup_style() {
+        use larp_hle::modules::gameinput::LastInput::{KeyboardMouse, Pad, PlayStationPad};
+        for input in [None, Some(KeyboardMouse), Some(Pad), Some(PlayStationPad)] {
+            assert_eq!(
+                prompt_style_now(PromptsAsked::Xbox, input, Some(Style::KeyCaps)),
+                None
+            );
+            for style in [Style::KeyCaps, Style::PlayStation] {
+                assert_eq!(
+                    prompt_style_now(PromptsAsked::Forced(style), input, None),
+                    Some(style)
+                );
+            }
+        }
+    }
 
     #[test]
     fn prompts_variable_maps_each_word_to_its_style() {

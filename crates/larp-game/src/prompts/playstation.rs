@@ -777,7 +777,7 @@ pub(crate) fn playstation(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use larp_core::pad::PadControl;
     use larp_formats::gfx::{self, Contour, Edge, Movie, Point, ShapeLook};
 
@@ -833,8 +833,13 @@ mod tests {
     /// The fixture icons drawn like the title's: a frame filling the
     /// 1280-twip cell, a shape, then the letter. A trigger's last two shapes
     /// are its two letters, the left one first.
-    fn title_like() -> Vec<u8> {
-        let fixture = icon_movie(&known_icons());
+    pub(crate) fn title_like() -> Vec<u8> {
+        let mut parts = super::super::fixtures::parts(&known_icons());
+        for (_, name) in &mut parts.classes {
+            let number = name.strip_prefix("icon_").unwrap();
+            *name = format!("platform_xbsx.input_icons.Main_Button_{number}");
+        }
+        let fixture = parts.movie();
         let movie = Movie::parse(&fixture).unwrap();
         let bodies: Vec<_> = known_icons()
             .into_iter()

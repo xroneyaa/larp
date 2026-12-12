@@ -7,9 +7,9 @@
 Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our **Enhanced Fork (v2+)** adds Raw Input (`WM_INPUT`) mouse camera look, mouse triggers, scroll-wheel cycling, PC keyboard key-cap prompts, and customizable `controls.ini` keybinds.
 
 ### Capturing & Releasing the Mouse
-- In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. `mnk` keeps the configured bindings available regardless of past controller input.
+- In `auto`, new keyboard/mouse activity immediately reclaims its mappings; a new meaningful controller action takes pad priority. Without new keyboard/mouse activity, mappings also return after all active pads have been idle for 300 ms, or when host polling detects the last pad disconnect. `mnk` keeps configured bindings available regardless of pad activity. Explicit pad-only or disabled keyboard/mouse settings are not automatically enabled.
 - While captured, a sampled short button/trigger press remains available to the next current pad reading for up to 100 ms. This does not change key bindings, extend mouse movement or generate repeated presses.
-- **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
+- **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the foreground game window** (`auto` or `mnk`, with keyboard/mouse enabled). A foreground click can reclaim keyboard/mouse input from a controller in `auto`.
 - **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
 
 ### Default PC Keyboard & Mouse Bindings
@@ -68,7 +68,11 @@ Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editab
 2. Edit any key or sensitivity value and restart the game.
 
 ### Showing PC Key-Cap Button Prompts In-Game
-With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:
+With `LARP_PROMPTS=auto` (the default), prompts follow the latest meaningful physical input: keyboard/mouse activity selects PC key caps, controller activity selects Xbox icons or PlayStation symbols for a recognized PlayStation pad. When host input polling detects that the last real controller disconnected, it selects key caps without restarting the game. Connecting an idle pad alone does not take ownership; use its buttons, triggers or sticks to select its prompts again. Synthesized keyboard-as-pad state and scripted input do not count as a real controller.
+
+This live prompt path is **experimental** and was not validated in-game or with real controllers for this change. It requires the known `1.0.2.1` executable (BLAKE3 `b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93`) and a class-lookup hook whose displaced instructions match before the title starts. Unknown builds keep the title's own pictures. If the lookup hook cannot be installed, supported movie-load replacement can still choose a style on the next icon-movie load, but already-visible icons will not switch live. Unsupported animated icons keep their original pictures.
+
+The implementation serves immutable UI movies with alternate classes and frame-updated wrappers; it does not mutate a GPU icon atlas. Keybind changes still require a restart. Explicit `LARP_PROMPTS=keys`, `playstation` or `xbox` stays fixed instead of following input. To force PC key caps (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:
 ```powershell
 $env:LARP_PROMPTS = 'keys'
 ```
@@ -81,8 +85,8 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
 
 1. **Close DS4Windows and Steam completely** before launching! Both tools intercept or create virtual Xbox controllers that conflict with native HID polling.
 2. Connect your DualSense or DualShock 4 via USB or Bluetooth and launch `series-s.cmd` or `series-x.cmd`.
-3. **PlayStation Prompts** (`Cross`, `Circle`, `Square`, `Triangle`, `L1`–`R2`, `Touchpad`) activate **automatically** when `LARP_PROMPTS=auto` detects a PlayStation controller.
-4. **Full PS5 DualSense Features** activate **automatically** whenever a PlayStation pad is connected — including pads woken from sleep or plugged in **after** `larp` starts (build `1.0.2.1`; Xbox controllers keep stock Xbox rumble and trigger behavior while no PlayStation pad is connected, and `LARP_PROMPTS=auto` is still chosen once at start):
+3. **PlayStation Prompts** (`Cross`, `Circle`, `Square`, `Triangle`, `L1`–`R2`, `Touchpad`) are selected by meaningful PlayStation controller activity in experimental live `LARP_PROMPTS=auto`; see [prompt behavior and limitations](#showing-pc-key-cap-button-prompts-in-game).
+4. **Full PS5 DualSense Features** activate **automatically** whenever a PlayStation pad is connected — including pads woken from sleep or plugged in **after** `larp` starts (build `1.0.2.1`; Xbox controllers keep stock Xbox rumble and trigger behavior while no PlayStation pad is connected; prompt selection is separate, as described above):
    - **Adaptive Triggers** (`LARP_DS_TRIGGERS=1`, default auto): byte-accurate PS5 trigger effects (`Weapon`, `Feedback`, `MultiFeedback`, `Slope`, `Vibration`, `MultiVibration`) on L2 & R2 over USB and Bluetooth. Active triggers are automatically released (`0x05`) and rumble motors stopped when the game exits so triggers do not stay stiff.
    - **R2 Vehicle Throttle Notch** & **PS5 Rumble Curve**: authentic PS5 70% R2 car throttle bump and PS5 dual-motor rumble split.
    - **Dynamic Light Bar**: follows the title's live PS5 light bar effects (e.g. flashing red/blue police lights) unless overridden via `LARP_DS_LIGHTBAR`.
@@ -112,7 +116,7 @@ Without extra files, `larp.exe` reads pads through **XInput**, which only sees X
 4. As with the DualSense, close Steam (Steam Input) and remappers such as DS4Windows / BetterJoy, so the pad isn't seen twice.
 
 Notes:
-- **Button prompts are chosen once at start.** If the pad is connected after the game has picked its prompts, `LARP_PROMPTS=auto` can show keyboard key caps. Force the style you want in `launch.ps1`: `$env:LARP_PROMPTS = 'xbox'`. Also make sure `LARP_CONTROLS` is not `mnk`.
+- **Experimental live prompts follow meaningful input, not an idle connection.** On the supported executable with its checked hook, using a connected pad selects Xbox or recognized PlayStation prompts; disconnecting the last real pad selects key caps once host polling detects it. See [prompt behavior and limitations](#showing-pc-key-cap-button-prompts-in-game). To keep Xbox icons fixed, set `$env:LARP_PROMPTS = 'xbox'` in `launch.ps1`.
 - **Input starts once pipeline compilation reaches 100 %**, the same as for any pad.
 - **A DualSense read by SDL gets no adaptive triggers or light bar effects** (see section 2). Leave `SDL3.dll` out if you only play with a PlayStation pad.
 
