@@ -2695,6 +2695,12 @@ fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
     }
 }
 
+/// Clips a normalized unordered view to its host copy. An explicit empty
+/// view stays empty so `buffer_uav` leaves its slot null and drops writes.
+fn clip_uav_elements(buffer: &mut D3D12_BUFFER_UAV, unit: u64, width: u64) {
+    buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
+}
+
 /// Diagnostics: a buffer view left null, and why (one of [`buffer_null`],
 /// named as `crate::nullviews` names it). Told at each doubling of the
 /// distinct views of a kind.
@@ -3338,10 +3344,7 @@ fn buffer_uav(
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
     let unit = if window.is_some() { 4 } else { element };
-    if window.is_some() && buffer.NumElements == 0 {
-        buffer.NumElements = u32::try_from((width / unit).saturating_sub(buffer.FirstElement)).unwrap_or(u32::MAX);
-    }
-    buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
+    clip_uav_elements(buffer, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
     if window.is_some() {
@@ -4524,6 +4527,83 @@ mod tests {
         // keeps the title's count (and is refused as past the end).
         assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
         assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
+    }
+
+    /// Runs the production final clip after the same raw normalization as
+    /// `buffer_uav`. Kept free of host/device setup for descriptor edge cases.
+    fn clipped_raw_uav(offset: u64, first: u64, count: u32, stride: u32, width: u64) -> (D3D12_BUFFER_UAV, u32) {
+        let (first, count, shift) = raw_window(offset, first, count, stride).expect("whole dwords");
+        let mut buffer = D3D12_BUFFER_UAV {
+            FirstElement: first,
+            NumElements: count,
+            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+            ..Default::default()
+        };
+        clip_uav_elements(&mut buffer, 4, width);
+        (buffer, shift)
+    }
+
+    #[test]
+    fn uav_final_clip_keeps_explicit_empty_raw_view_null() {
+        // #2493/#2297 world-entry descriptor: test8's expansion must not
+        // turn an explicit empty UAV into writable remainder-of-copy memory.
+        let (buffer, shift) = clipped_raw_uav(0, 10891968, 0, 4, 182452224);
+        assert_eq!((buffer.FirstElement, buffer.NumElements, shift), (10891968, 0, 0));
+        assert_eq!(
+            refusal(DXGI_FORMAT_R32_TYPELESS, buffer.FirstElement, buffer.NumElements, true, 4, 182452224),
+            buffer_null::NO_ELEMENTS
+        );
+    }
+
+    #[test]
+    fn uav_final_clip_keeps_explicit_empty_structured_view_null() {
+        // Offset and stride produce a nonzero shader shift; even then no
+        // records means no dwords, not the bytes after its aligned start.
+        let (buffer, shift) = clipped_raw_uav(4, 3, 0, 16, 256);
+        assert_eq!((buffer.FirstElement, buffer.NumElements, shift), (12, 0, 4));
+        assert_eq!(
+            refusal(DXGI_FORMAT_R32_TYPELESS, buffer.FirstElement, buffer.NumElements, true, 4, 256),
+            buffer_null::NO_ELEMENTS
+        );
+    }
+
+    #[test]
+    fn uav_final_clip_preserves_positive_raw_and_structured_windows() {
+        // The 16-byte alignment prefix remains visible only through the
+        // shader's shift; positive counts still clip at the host-copy end.
+        for (offset, first, count, stride, width, wanted) in [
+            (4, 1, 2, 4, 64, (0, 4, 8)),
+            (4, 1, 3, 12, 64, (4, 9, 0)),
+            (4, 1, 8, 4, 16, (0, 4, 8)),
+            (4, 1, 8, 12, 32, (4, 4, 0)),
+        ] {
+            let (buffer, shift) = clipped_raw_uav(offset, first, count, stride, width);
+            assert_eq!((buffer.FirstElement, buffer.NumElements, shift), wanted);
+            assert_eq!(buffer.StructureByteStride, 0);
+            assert!(buffer_uav_view_ok(DXGI_FORMAT_R32_TYPELESS, &buffer, width));
+        }
+        // An entirely out-of-copy positive view retains its count so the
+        // normal validation path refuses it, rather than inventing emptiness.
+        let (buffer, _) = clipped_raw_uav(0, 16, 2, 4, 64);
+        assert_eq!(buffer.NumElements, 2);
+        assert!(!buffer_uav_view_ok(DXGI_FORMAT_R32_TYPELESS, &buffer, 64));
+    }
+
+    #[test]
+    fn uav_final_clip_preserves_typed_empty_and_positive_counts() {
+        for (count, width, wanted) in [(0, 64, 0), (3, 64, 3), (16, 20, 2)] {
+            // Typed descriptors reach the clip with their offset already
+            // added in elements: offset4 + first2 gives first3 at unit4.
+            let mut buffer = D3D12_BUFFER_UAV {
+                FirstElement: 3,
+                NumElements: count,
+                ..Default::default()
+            };
+            clip_uav_elements(&mut buffer, 4, width);
+            assert_eq!(buffer.FirstElement, 3);
+            assert_eq!(buffer.NumElements, wanted);
+            assert_eq!(buffer.Flags.0, 0);
+        }
     }
 
     /// Typed buffer views of integer formats are marked in the table of
