@@ -1734,6 +1734,159 @@ fn sun_strip_cell((width, height): (u32, u32), viewport: &D3D12_VIEWPORT) -> Opt
     ((row - cell).abs() <= 0.001).then_some(cell as u32)
 }
 
+/// Known table UAV slots and whether format-matching fallback is safe.
+/// `Role::Resolve` (`34fb51b8`) declares multiple full-res `R32_UINT`/`R32_TYPELESS`
+/// UAVs (`outMeta` 136, `outSpec2P` 152, `outSpecP` 160), so fallback is
+/// disabled: check `LIGHT` `(1, 176)` then `LIGHT_CB` `(1, 184)` only, else skip.
+fn ambient_uav_slots(role: crate::ambient::Role) -> (&'static [(u8, u32)], bool) {
+    use crate::ambient::{AIR, ALPHA, LIGHT, LIGHT_CB, MISS_LIGHT, RADIANCE, Role};
+    match role {
+        Role::Resolve => (&[LIGHT, LIGHT_CB], false),
+        Role::Radiance => (&[RADIANCE], true),
+        Role::Miss => (&[MISS_LIGHT], true),
+        Role::Air => (&[AIR], true),
+        Role::Alpha => (&[ALPHA], true),
+    }
+}
+
+/// Extracts `(resource, explicit_uav_view_format)` requiring the descriptor kind
+/// (`View::Unordered` vs `View::Shader`) to match `kind`.
+fn ambient_view_resource(kind: ResourceType, view: &View) -> Option<(usize, Option<DXGI_FORMAT>)> {
+    match (kind, view) {
+        (ResourceType::Uav, View::Unordered(r, _, desc)) => {
+            let vf = desc.and_then(|d| {
+                (d[0] != 0).then(|| DXGI_FORMAT(crate::resource::target_format(crate::resource::pc_format(d[0])) as i32))
+            });
+            Some((*r, vf))
+        }
+        (ResourceType::Srv, View::Shader(r, desc)) => {
+            // Reject depth-stencil stencil-plane views (Victory, capture haze2).
+            if let Some(d) = desc
+                && (matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1))
+            {
+                return None;
+            }
+            Some((*r, None))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `desc` and its optional explicit UAV `view_format` match `role`
+/// and the UAV format `crate::ambient::after` builds from `desc.Format`.
+fn ambient_uav_fits(
+    role: crate::ambient::Role,
+    desc: &D3D12_RESOURCE_DESC,
+    view_format: Option<DXGI_FORMAT>,
+) -> bool {
+    use crate::ambient::{AIR_FORMAT, ALPHA_FORMAT, LIGHT_FORMAT, RADIANCE_FORMAT, Role};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_TYPELESS};
+    let dim_ok = if matches!(role, Role::Air | Role::Alpha) {
+        desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+    } else {
+        desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
+    };
+    let res_ok = match role {
+        Role::Resolve => matches!(desc.Format, LIGHT_FORMAT | DXGI_FORMAT_R32_TYPELESS),
+        Role::Radiance | Role::Miss => desc.Format == RADIANCE_FORMAT,
+        Role::Air => matches!(desc.Format, AIR_FORMAT | DXGI_FORMAT_R16G16B16A16_FLOAT),
+        Role::Alpha => matches!(desc.Format, ALPHA_FORMAT | DXGI_FORMAT_R16G16B16A16_FLOAT),
+    };
+    let after_format = if desc.Format == DXGI_FORMAT_R32_TYPELESS { LIGHT_FORMAT } else { desc.Format };
+    dim_ok && res_ok && view_format.is_none_or(|vf| vf == after_format)
+}
+
+/// Selects a declared table slot for `kind`: checks `places` first, and only
+/// scans remaining declared table slots when `allow_fallback` is true.
+fn select_ambient_table_slot<T>(
+    used: &[UsedResource],
+    kind: ResourceType,
+    places: &[(u8, u32)],
+    allow_fallback: bool,
+    mut entry: impl FnMut((u8, u32)) -> Option<T>,
+    mut fits: impl FnMut(&T) -> bool,
+) -> Option<((u8, u32), T)> {
+    let is_kind = |u: &UsedResource| u.kind == kind && u.root == RootType::Table;
+    for &at in places {
+        if used.iter().any(|u| is_kind(u) && (u.slot, u.table_offset_dwords) == at)
+            && let Some(found) = entry(at)
+            && fits(&found)
+        {
+            return Some((at, found));
+        }
+    }
+    if !allow_fallback {
+        return None;
+    }
+    for u in used.iter().filter(|u| is_kind(u)) {
+        let at = (u.slot, u.table_offset_dwords);
+        if let Some(found) = entry(at)
+            && fits(&found)
+        {
+            return Some((at, found));
+        }
+    }
+    None
+}
+
+/// Logs semantic `tab1` UAV slots and selected bindings once on the first
+/// `Role::Resolve` dispatch (lock-free fast path).
+fn log_resolve_descriptors_once(
+    program: &str,
+    used: &[UsedResource],
+    roots: &[Root],
+    selected_uav: Option<((u8, u32), &D3D12_RESOURCE_DESC, Option<DXGI_FORMAT>)>,
+    selected_depth: Option<((u8, u32), &D3D12_RESOURCE_DESC)>,
+) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if LOGGED.load(Ordering::Relaxed) || LOGGED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut slots = String::new();
+    for off in [128u32, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208] {
+        let decl = used
+            .iter()
+            .any(|u| u.kind == ResourceType::Uav && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (1, off));
+        let view = roots
+            .get(1)
+            .and_then(|r| match *r {
+                Root::Table(t) => crate::descriptor::view(t + u64::from(off) * 4),
+                _ => None,
+            })
+            .map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
+        if !slots.is_empty() {
+            slots.push(' ');
+        }
+        let _ = std::fmt::Write::write_fmt(&mut slots, format_args!("{off}[{}]=", if decl { 'u' } else { '-' }));
+        match view.as_ref().and_then(|v| ambient_view_resource(ResourceType::Uav, v)) {
+            Some((r, vf)) => match crate::resource::host_resource(r as This) {
+                Some(h) => {
+                    // SAFETY: a live resource.
+                    let d = unsafe { h.GetDesc() };
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut slots,
+                        format_args!("{}/{}/d{}:{}x{}x{}", d.Format.0, vf.map_or(0, |f| f.0), d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize),
+                    );
+                }
+                None => slots.push_str("nohost"),
+            },
+            None => slots.push_str(match view {
+                Some(View::Shader(..)) => "srv",
+                Some(View::Constant(..)) => "cbv",
+                Some(_) => "other",
+                None => "none",
+            }),
+        }
+    }
+    tracing::info!(
+        program,
+        uav = ?selected_uav.map(|(at, d, vf)| (at, d.Format.0, vf.map_or(0, |f| f.0), d.Width, d.Height)),
+        depth = ?selected_depth.map(|(at, d)| (at, d.Format.0, d.Width, d.Height)),
+        slots = %slots,
+        "ambient resolve descriptors (first variant)"
+    );
+}
+
 /// The frame line's part for [`SHADOW_LEFT_OUT`], if any are left out.
 pub(crate) fn shadow_line(frames: f64) {
     let left_out = SHADOW_LEFT_OUT.swap(0, Ordering::Relaxed);
@@ -4777,10 +4930,11 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`): the image the program wrote and, for the
     /// resolve and the miss program, the scene's depth it read, found in its
-    /// tables at the places Victory found them, else by format and size.
-    /// Whether it recorded anything.
+    /// tables at the places Victory found them (else by format and size,
+    /// except for resolve UAVs which never fall back onto metadata or specular
+    /// targets). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{ALPHA, ALPHA_FORMAT, AIR, AIR_FORMAT, DEPTH, LIGHT, LIGHT_CB, LIGHT_FORMAT, MISS_DEPTH, MISS_LIGHT, RADIANCE, RADIANCE_FORMAT, Role};
+        use crate::ambient::{DEPTH, MISS_DEPTH, Role};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -4804,7 +4958,8 @@ impl State {
         }
         let want_3d = matches!(role, Role::Air | Role::Alpha);
         let roots = self.roots_ref(true);
-        let entry = |(slot, offset): (u8, u32)| -> Option<(ID3D12Resource, D3D12_RESOURCE_DESC)> {
+        let entry = |kind: ResourceType, (slot, offset): (u8, u32)|
+            -> Option<(ID3D12Resource, D3D12_RESOURCE_DESC, Option<DXGI_FORMAT>)> {
             let Some(&Root::Table(table)) = roots.get(usize::from(slot)) else {
                 return None;
             };
@@ -4812,68 +4967,51 @@ impl State {
             // host texture placed_texture gives.
             let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
             let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
-            // A depth-stencil texture's view of its stencil plane (formats
-            // X32_TYPELESS_G8X24_UINT, X24_TYPELESS_G8_UINT, or a 2D view of
-            // plane 1) is no depth (Victory, capture haze2).
-            if let View::Shader(_, Some(d)) = &view
-                && (matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1))
-            {
-                return None;
-            }
-            let resource = match view {
-                View::Shader(r, _) | View::Unordered(r, ..) => r,
-                _ => return None,
-            };
+            let (resource, view_format) = ambient_view_resource(kind, &view)?;
             let host = crate::resource::host_resource(resource as This)?.clone();
             // SAFETY: a live resource.
             let desc = unsafe { host.GetDesc() };
-            let dim_ok = if want_3d {
+            let dim_ok = if want_3d && kind == ResourceType::Uav {
                 desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
             } else {
                 desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
             };
-            dim_ok.then_some((host, desc))
+            dim_ok.then_some((host, desc, view_format))
         };
-        let find = |kind: ResourceType, places: &[(u8, u32)], fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
-            let used = |u: &&UsedResource| u.kind == kind && u.root == RootType::Table;
-            places
-                .iter()
-                .copied()
-                .find_map(|at| {
-                    let usual = t.used.iter().filter(used).any(|u| (u.slot, u.table_offset_dwords) == at);
-                    usual.then(|| entry(at)).flatten().filter(|(_, d)| fits(d))
-                })
-                .or_else(|| {
-                    t.used.iter().filter(used).filter_map(|u| entry((u.slot, u.table_offset_dwords))).find(|(_, d)| fits(d))
-                })
+        let find = |kind: ResourceType,
+                    places: &[(u8, u32)],
+                    allow_fallback: bool,
+                    fits: &dyn Fn(&D3D12_RESOURCE_DESC, Option<DXGI_FORMAT>) -> bool| {
+            select_ambient_table_slot(&t.used, kind, places, allow_fallback, |at| entry(kind, at), |(_, d, vf)| fits(d, *vf))
         };
-        let (places, format): (&[(u8, u32)], _) = match role {
-            Role::Resolve => (&[LIGHT, LIGHT_CB], LIGHT_FORMAT),
-            Role::Radiance => (&[RADIANCE], RADIANCE_FORMAT),
-            Role::Miss => (&[MISS_LIGHT], RADIANCE_FORMAT),
-            Role::Air => (&[AIR], AIR_FORMAT),
-            Role::Alpha => (&[ALPHA], ALPHA_FORMAT),
-        };
-        let Some((image, of)) = find(ResourceType::Uav, places, &|d| {
-            d.Format == format
-                || (role == Role::Resolve
-                    && d.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS)
-                || (matches!(role, Role::Air | Role::Alpha)
-                    && d.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT)
-        }) else {
+        let (places, allow_fallback) = ambient_uav_slots(role);
+        let Some((uav_at, (image, of, uav_vf))) =
+            find(ResourceType::Uav, places, allow_fallback, &|d, vf| ambient_uav_fits(role, d, vf))
+        else {
+            if role == Role::Resolve {
+                log_resolve_descriptors_once(&p.name, &t.used, roots, None, None);
+            }
             once!(?role, program = %p.name, "no stand-in for the indirect light: no image of its format in the program's tables");
             return false;
         };
         let depth = match role {
             Role::Radiance | Role::Air | Role::Alpha => None,
             Role::Resolve => {
-                let fits = |d: &D3D12_RESOURCE_DESC| {
+                let fits = |d: &D3D12_RESOURCE_DESC, _: Option<DXGI_FORMAT>| {
                     crate::ambient::depth_read(d.Format).is_some() && (d.Width, d.Height) == (of.Width, of.Height)
                 };
-                let Some((depth, _)) = find(ResourceType::Srv, &[DEPTH], &fits) else {
+                let Some((depth_at, (depth, depth_desc, _))) = find(ResourceType::Srv, &[DEPTH], true, &fits) else {
+                    log_resolve_descriptors_once(&p.name, &t.used, roots, Some((uav_at, &of, uav_vf)), None);
                     once!(?role, program = %p.name, "no stand-in for the indirect light: no depth of the light's size in the program's tables");
                     return false;
                 };
+                log_resolve_descriptors_once(
+                    &p.name,
+                    &t.used,
+                    roots,
+                    Some((uav_at, &of, uav_vf)),
+                    Some((depth_at, &depth_desc)),
+                );
                 Some(depth)
             }
             Role::Miss => {
@@ -4900,13 +5038,13 @@ impl State {
                     let in_frame = || {
                         let cached = LAST_MISS_DEPTH_OFF.load(Ordering::Relaxed);
                         if cached != u32::MAX
-                            && let Some((r, d)) = entry((0, cached)).filter(|(_, d)| fits(d))
+                            && let Some((r, d, _)) = entry(ResourceType::Srv, (0, cached)).filter(|(_, d, _)| fits(d))
                         {
                             return Some((r, d));
                         }
                         let mut plain: Option<(u32, ID3D12Resource, D3D12_RESOURCE_DESC)> = None;
                         for offset in (0..1600u32).step_by(8) {
-                            if let Some((r, d)) = entry((0, offset)).filter(|(_, d)| fits(d)) {
+                            if let Some((r, d, _)) = entry(ResourceType::Srv, (0, offset)).filter(|(_, d, _)| fits(d)) {
                                 if matches!(d.Format, DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
                                     LAST_MISS_DEPTH_OFF.store(offset, Ordering::Relaxed);
                                     return Some((r, d));
@@ -4922,7 +5060,10 @@ impl State {
                         })
                     };
                     // If no matching depth is found (e.g. cutscenes), fall back to depth-free fill.
-                    find(ResourceType::Srv, &[MISS_DEPTH], &fits).or_else(in_frame).map(|(d, _)| d)
+                    find(ResourceType::Srv, &[MISS_DEPTH], true, &|d, _| fits(d))
+                        .map(|(_, (r, d, _))| (r, d))
+                        .or_else(in_frame)
+                        .map(|(d, _)| d)
                 }
             }
         };
@@ -9075,6 +9216,128 @@ mod tests {
             assert_eq!(sun_strip_cell((768, 3072), &bad), None);
         }
         assert_eq!(sun_strip_cell((0, 0), &valid), None);
+    }
+
+    fn test_table_res(kind: ResourceType, slot: u8, offset: u32) -> UsedResource {
+        UsedResource { kind, root: RootType::Table, table_offset_dwords: offset, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot }
+    }
+
+    fn test_tex2d(format: DXGI_FORMAT, array_size: u16) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1920, Height: 1080, DepthOrArraySize: array_size, Format: format, ..Default::default() }
+    }
+
+    #[test]
+    fn ambient_view_resource_and_format_compatibility() {
+        use crate::ambient::Role;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT,
+        };
+
+        let srv = View::Shader(0x100, None);
+        let uav = View::Unordered(0x200, 0, None);
+        assert_eq!(ambient_view_resource(ResourceType::Uav, &srv), None);
+        assert_eq!(ambient_view_resource(ResourceType::Srv, &uav), None);
+        assert_eq!(ambient_view_resource(ResourceType::Uav, &View::Constant(0x300, 256)), None);
+
+        let mut d_f32 = [0u32; 10];
+        d_f32[0] = DXGI_FORMAT_R32_FLOAT.0 as u32;
+        let mut d_u32 = [0u32; 10];
+        d_u32[0] = DXGI_FORMAT_R32_UINT.0 as u32;
+        assert_eq!(ambient_view_resource(ResourceType::Uav, &View::Unordered(0x200, 0, Some(d_f32))), Some((0x200, Some(DXGI_FORMAT_R32_FLOAT))));
+        assert_eq!(ambient_view_resource(ResourceType::Uav, &View::Unordered(0x200, 0, Some(d_u32))), Some((0x200, Some(DXGI_FORMAT_R32_UINT))));
+
+        let mut stencil = [0u32; 10];
+        stencil[0] = 22;
+        assert_eq!(ambient_view_resource(ResourceType::Srv, &View::Shader(0x100, Some(stencil))), None);
+
+        // Both resource format (used by ambient::after) and explicit view format must agree.
+        assert!(ambient_uav_fits(Role::Resolve, &test_tex2d(DXGI_FORMAT_R32_TYPELESS, 1), None));
+        assert!(ambient_uav_fits(Role::Resolve, &test_tex2d(DXGI_FORMAT_R32_TYPELESS, 1), Some(DXGI_FORMAT_R32_UINT)));
+        assert!(!ambient_uav_fits(Role::Resolve, &test_tex2d(DXGI_FORMAT_R32_TYPELESS, 1), Some(DXGI_FORMAT_R32_FLOAT)));
+        assert!(!ambient_uav_fits(Role::Resolve, &test_tex2d(DXGI_FORMAT_R32_FLOAT, 1), Some(DXGI_FORMAT_R32_UINT)));
+        assert!(!ambient_uav_fits(Role::Resolve, &test_tex2d(DXGI_FORMAT_R32_UINT, 1), Some(DXGI_FORMAT_R32_FLOAT)));
+        let tex3d = |f| D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, Width: 160, Height: 90, DepthOrArraySize: 64, Format: f, ..Default::default() };
+        assert!(ambient_uav_fits(Role::Air, &tex3d(DXGI_FORMAT_R11G11B10_FLOAT), Some(DXGI_FORMAT_R11G11B10_FLOAT)));
+        assert!(!ambient_uav_fits(Role::Air, &tex3d(DXGI_FORMAT_R11G11B10_FLOAT), Some(DXGI_FORMAT_R16G16B16A16_FLOAT)));
+    }
+
+    #[test]
+    fn resolve_uav_strict_semantic_selection_and_fallbacks() {
+        use crate::ambient::{DEPTH, LIGHT, LIGHT_CB, Role};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT,
+        };
+
+        let used: Vec<UsedResource> = [128, 136, 152, 160, 176, 184, 192]
+            .into_iter()
+            .map(|off| test_table_res(ResourceType::Uav, 1, off))
+            .collect();
+        let (places, allow_fallback) = ambient_uav_slots(Role::Resolve);
+        assert!(!allow_fallback);
+
+        // 34fb51b8 packed diffuse at (1,184) with float (1,176) picks LIGHT_CB.
+        let picked = select_ambient_table_slot(&used, ResourceType::Uav, places, allow_fallback, |at| match at {
+            (1, 136) | (1, 152) | (1, 160) => Some((test_tex2d(DXGI_FORMAT_R32_UINT, 1), None)),
+            (1, 176) => Some((test_tex2d(DXGI_FORMAT_R11G11B10_FLOAT, 1), None)),
+            (1, 184) => Some((test_tex2d(DXGI_FORMAT_R32_TYPELESS, 1), Some(DXGI_FORMAT_R32_UINT))),
+            _ => None,
+        }, |(d, vf)| ambient_uav_fits(Role::Resolve, d, *vf));
+        assert_eq!(picked.map(|(at, _)| at), Some(LIGHT_CB));
+
+        // Legacy packed diffuse at (1,176) with (1,184) unbound picks LIGHT.
+        let picked = select_ambient_table_slot(&used, ResourceType::Uav, places, allow_fallback, |at| match at {
+            (1, 136) | (1, 152) | (1, 176) => Some((test_tex2d(DXGI_FORMAT_R32_UINT, 1), None)),
+            _ => None,
+        }, |(d, vf)| ambient_uav_fits(Role::Resolve, d, *vf));
+        assert_eq!(picked.map(|(at, _)| at), Some(LIGHT));
+        // Preserve the legacy slot's priority if another packed UAV is bound too.
+        let picked = select_ambient_table_slot(&used, ResourceType::Uav, places, allow_fallback,
+            |_| Some((test_tex2d(DXGI_FORMAT_R32_UINT, 1), None)),
+            |(d, vf)| ambient_uav_fits(Role::Resolve, d, *vf));
+        assert_eq!(picked.map(|(at, _)| at), Some(LIGHT));
+
+        // packFlag==0 float (1,176) + unbound/mismatched (1,184): must skip, never hijack outZ/outMeta/outSpec*P.
+        for bad_184 in [
+            None,
+            Some((test_tex2d(DXGI_FORMAT_R32_TYPELESS, 1), Some(DXGI_FORMAT_R32_FLOAT))),
+            Some((test_tex2d(DXGI_FORMAT_R32_FLOAT, 1), Some(DXGI_FORMAT_R32_UINT))),
+            Some((test_tex2d(DXGI_FORMAT_R32_UINT, 2), None)),
+        ] {
+            let picked = select_ambient_table_slot(&used, ResourceType::Uav, places, allow_fallback, |at| match at {
+                (1, 128) => Some((test_tex2d(DXGI_FORMAT_R32_TYPELESS, 1), None)),
+                (1, 136) | (1, 152) | (1, 160) => Some((test_tex2d(DXGI_FORMAT_R32_UINT, 1), None)),
+                (1, 176) => Some((test_tex2d(DXGI_FORMAT_R11G11B10_FLOAT, 1), None)),
+                (1, 184) => bad_184,
+                _ => None,
+            }, |(d, vf)| ambient_uav_fits(Role::Resolve, d, *vf));
+            assert_eq!(picked.map(|(at, _)| at), None);
+        }
+
+        // Non-table UAV or SRV at (1,176)/(1,184) never matches.
+        let non_table = [
+            UsedResource { root: RootType::Descriptor, ..test_table_res(ResourceType::Uav, 1, 184) },
+            test_table_res(ResourceType::Srv, 1, 176),
+            test_table_res(ResourceType::Uav, 1, 136),
+        ];
+        assert_eq!(
+            select_ambient_table_slot(&non_table, ResourceType::Uav, places, allow_fallback, |_| Some((test_tex2d(DXGI_FORMAT_R32_UINT, 1), None)), |(d, vf)| ambient_uav_fits(Role::Resolve, d, *vf)).map(|(at, _)| at),
+            None,
+        );
+
+        // Non-resolve UAVs and Resolve depth SRV (34fb51b8 depthTex at (0,688)) keep fallback.
+        let (rad_places, rad_fb) = ambient_uav_slots(Role::Radiance);
+        assert!(rad_fb);
+        assert_eq!(
+            select_ambient_table_slot(&[test_table_res(ResourceType::Uav, 1, 48)], ResourceType::Uav, rad_places, rad_fb, |_| Some((test_tex2d(DXGI_FORMAT_R11G11B10_FLOAT, 1), None)), |(d, vf)| ambient_uav_fits(Role::Radiance, d, *vf)).map(|(at, _)| at),
+            Some((1, 48)),
+        );
+        let depth_srvs = [test_table_res(ResourceType::Srv, 0, DEPTH.1), test_table_res(ResourceType::Srv, 0, 688)];
+        assert_eq!(
+            select_ambient_table_slot(&depth_srvs, ResourceType::Srv, &[DEPTH], true, |at| Some(test_tex2d(if at == (0, 688) { DXGI_FORMAT_R32_FLOAT } else { DXGI_FORMAT_R16G16B16A16_FLOAT }, 1)), |d| crate::ambient::depth_read(d.Format).is_some()).map(|(at, _)| at),
+            Some((0, 688)),
+        );
     }
 
     /// Valid draws keep the exact products the unchecked code computed:
