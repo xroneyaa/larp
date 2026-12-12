@@ -190,14 +190,14 @@ mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, |_| {})
+        build_cs_full(body, heap, [1, 1, 1], false, false, None, false, |_| {})
     }
 
     /// [`build_cs`] for `threads`, a wave64 program with `wave64`; `emitted`: through
     /// [`super::super::emit`] (its retries included, such as taking per-lane branches
     /// wave-wide), else lowered once.
     fn build_cs_with(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool, emitted: bool) -> HostShader {
-        build_cs_full(body, heap, threads, wave64, emitted, None, |_| {})
+        build_cs_full(body, heap, threads, wave64, emitted, None, false, |_| {})
     }
 
     fn build_cs_with_table_entry(
@@ -206,7 +206,7 @@ mod gpu {
         extra_uav: Option<u32>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, check)
+        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, false, check)
     }
 
     fn build_cs_full(
@@ -216,6 +216,7 @@ mod gpu {
         wave64: bool,
         emitted: bool,
         extra_uav: Option<u32>,
+        per_lane: bool,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
@@ -223,8 +224,18 @@ mod gpu {
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, sgpr(i)));
         }
+        if per_lane {
+            // Preserve the logical thread's byte address before the body overwrites v0.
+            // v_lshlrev_b32 v6, 2, v0; v6 is reserved by the wave fixtures.
+            words.push(0x1A << 25 | 6 << 17 | 130);
+        }
         words.extend_from_slice(body);
-        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        if per_lane {
+            // buffer_store_dword v0, v6, s[8:11], 0 offen.
+            words.extend([0x38 << 26 | 0x1C << 18 | 1 << 12, 0x80 << 24 | 2 << 16 | 6]);
+        } else {
+            words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        }
         words.push(S_ENDPGM);
         let mut native = NativeProgram {
             stage: HwStage::Cs,
@@ -521,9 +532,17 @@ mod gpu {
     /// read zeros (the table's descriptor is the raw view at heap slot 0),
     /// but the table of strides, which holds `typed`'s.
     fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
+        run_words(host, shader, cases, typed, 1)
+    }
+
+    /// Full per-lane output; unlike the legacy scalar fixture no lanes race one address.
+    fn run_words(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>, words: usize) -> Result<Vec<u32>, String> {
+        assert!((1..=128).contains(&words));
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
         let n = cases.len() as u64;
+        let output_bytes = words as u64 * 4;
+        let target_bytes = output_bytes.max(256);
         // SAFETY: D3D12 calls on live objects with valid descriptions; the
         // list's resources outlive its execution (waited for below).
         unsafe {
@@ -538,9 +557,9 @@ mod gpu {
             let list: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .map_err(|e| e.to_string())?;
-            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let target = buffer(device, target_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
-            let back = buffer(device, 4 * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let back = buffer(device, output_bytes * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -555,7 +574,7 @@ mod gpu {
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_UAV {
                         FirstElement: 0,
-                        NumElements: 64,
+                        NumElements: (target_bytes / 4) as u32,
                         Flags: D3D12_BUFFER_UAV_FLAG_RAW,
                         ..Default::default()
                     },
@@ -717,7 +736,7 @@ mod gpu {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                list.CopyBufferRegion(&back, 4 * i as u64, &target, 0, 4);
+                list.CopyBufferRegion(&back, output_bytes * i as u64, &target, 0, output_bytes);
                 list.ResourceBarrier(&[transition(
                     &target,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -740,7 +759,7 @@ mod gpu {
             }
             let mut p = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-            let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len()).to_vec();
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len() * words).to_vec();
             back.Unmap(0, None);
             Ok(out)
         }
@@ -778,6 +797,127 @@ mod gpu {
             ran += 1;
         }
         assert!(ran > 0, "no SM 6.6 device");
+    }
+
+    struct Wave32Override(Option<bool>);
+    impl Wave32Override {
+        fn new() -> Self { Self(lower::TEST_HOST_WAVE32.replace(Some(true))) }
+    }
+    impl Drop for Wave32Override {
+        fn drop(&mut self) { lower::TEST_HOST_WAVE32.set(self.0); }
+    }
+
+    fn wave_host() -> Host {
+        let host = checked_device(false).expect("wave regressions require physical SM 6.6 hardware");
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: supported feature query, no override of device capabilities.
+        unsafe { host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,
+            (&raw mut options).cast(), size_of_val(&options) as u32).expect("wave options"); }
+        assert!(options.WaveOps.as_bool() && options.WaveLaneCountMin == 32 && options.WaveLaneCountMax == 32,
+            "this ignored physical test requires a native wave32-only host");
+        host
+    }
+
+    fn assert_wave_debug_clean(host: &Host) {
+        if std::env::var_os("LARP_TEST_GBV").is_some() {
+            let messages = debug_messages(host).expect("wave regression requires an active debug info queue");
+            let failures: Vec<_> = messages.iter().filter(|(severity, _)| *severity <= 1).collect();
+            assert!(failures.is_empty(), "wave regression debug/GBV errors: {failures:?}");
+            println!("Wave debug/GBV: startup-enabled device, {} messages, no errors/corruption", messages.len());
+        }
+    }
+
+    fn wave_shader(body: &[u32], threads: u32, wave64: bool) -> HostShader {
+        let shader = build_cs_full(body, false, [threads, 1, 1], wave64, false, None, true, |_| {});
+        let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref())
+            .expect("wave regression requires the DXIL validator, not a silent skip");
+        let mut dxil = shader.dxil.clone();
+        validator.validate(&mut dxil).expect("wave regression DXIL validation");
+        shader
+    }
+
+    #[test]
+    #[ignore = "manual physical wave32 DPP full-lane regression; run alone"]
+    fn dpp_masks_keep_guest_upper_rows_on_wave32_hardware() {
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = wave_host();
+        let _wave32 = Wave32Override::new();
+        for wave64 in [false, true] { for exchange in [false, true] { for threads in [64, 128] {
+            for rows in [0u8, 3, 12, 5, 10, 15] { for banks in [0u8, 1, 5, 10, 15] {
+                let mut body = vec![vop1(1, 5, 256), vop1(1, 0, 255), 0xDEAD_BEEF];
+                // v_mov_b32 v0, v5 row_mirror; DPP masks cover the guest wave.
+                body.extend([0x7E00_02FA, (u32::from(rows) << 28) | (u32::from(banks) << 24) | 0x0001_4005]);
+                if exchange {
+                    // v_mbcnt_lo_u32_b32 v7, -1, 0 forces the cross-half path for guest64.
+                    body.extend([0xD765_0007, 193 | (128 << 9)]);
+                }
+                let shader = wave_shader(&body, threads, wave64);
+                let out = run_words(&host, &shader, &[[0; 4]], None, threads as usize).expect("DPP full-lane run");
+                for (tid, got) in out.into_iter().enumerate() {
+                    let lane = tid as u32 % if wave64 { 64 } else { 32 };
+                    let enabled = rows >> (lane / 16) & banks >> (lane % 16 / 4) & 1 != 0;
+                    let want = if enabled { (tid as u32 & !15) | (15 - (tid as u32 & 15)) } else { 0xDEAD_BEEF };
+                    assert_eq!(got, want, "wave64={wave64}, exchange={exchange}, threads={threads}, row={rows:#x}, bank={banks:#x}, tid={tid}");
+                }
+            }}
+        }}}
+        assert_wave_debug_clean(&host);
+        println!("DPP: guest32/64, half-local/exchange, 64/128 threads, 240 masks, all lanes and validated DXIL passed");
+    }
+
+    #[test]
+    #[ignore = "manual physical wave32 implicit accumulator full-lane regression; run alone"]
+    fn first_lane_after_implicit_accumulator_uses_guest_lower_half() {
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = wave_host();
+        let _wave32 = Wave32Override::new();
+        for wave64 in [false, true] { for threads in [64, 128] { for op in [0x2Bu32, 0x1F, 0x06] {
+            let body = [
+                vop1(0x06, 0, 256), // v_cvt_f32_u32 v0, v0 (logical thread ID)
+                vop1(1, 1, 242), // uniform 1.0
+                op << 25 | 1 << 9 | 242, // v_fmac/mac/mac_legacy_f32 v0, 1.0, v1
+                vop1(0x02, 12, 256), // v_readfirstlane_b32 s12, v0
+                vop1(1, 0, 12),
+                0xD765_0007, 193 | (128 << 9), // force split guest64 exchange
+            ];
+            let shader = wave_shader(&body, threads, wave64);
+            let out = run_words(&host, &shader, &[[0; 4]], None, threads as usize).expect("accumulator full-lane run");
+            for (tid, got) in out.into_iter().enumerate() {
+                let wave = if wave64 { 64 } else { 32 };
+                let want = ((tid / wave * wave + 1) as f32).to_bits();
+                assert_eq!(got, want, "wave64={wave64}, threads={threads}, op={op:#x}, tid={tid}");
+            }
+        }}}
+        assert_wave_debug_clean(&host);
+        println!("Implicit accumulator: FMAC, MAC, legacy MAC, guest32/64, 64/128 threads, all lanes passed");
+    }
+
+    #[test]
+    #[ignore = "manual physical wave32 preserved-half full-lane regression; run alone"]
+    fn first_lane_after_partial_write_keeps_guest_lower_half() {
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = wave_host();
+        let _wave32 = Wave32Override::new();
+        for wave64 in [false, true] { for threads in [64, 128] { for uniform_dst in [false, true] {
+            let mut body = vec![0x1A << 25 | 0 << 17 | 144]; // old v0 = logical thread ID << 16
+            if uniform_dst { body.push(vop1(1, 0, 128)); }
+            body.extend([
+                vop1(0x0A, 0, 242), // uniform 1.0 f16 into low half; high half must survive
+                vop1(0x02, 12, 256), // v_readfirstlane_b32 s12, v0
+                vop1(1, 0, 12),
+                0xD765_0007, 193 | (128 << 9), // force split guest64 exchange
+            ]);
+            let shader = wave_shader(&body, threads, wave64);
+            let out = run_words(&host, &shader, &[[0; 4]], None, threads as usize).expect("preserved-half full-lane run");
+            for (tid, got) in out.into_iter().enumerate() {
+                let wave = if wave64 { 64 } else { 32 };
+                let high = if uniform_dst { 0 } else { ((tid / wave * wave) as u32) << 16 };
+                assert_eq!(got, high | 0x3C00,
+                    "wave64={wave64}, threads={threads}, uniform_dst={uniform_dst}, tid={tid}");
+            }
+        }}}
+        assert_wave_debug_clean(&host);
+        println!("Preserved-half: guest32/64, 64/128 threads, uniform/varying old VGPR, all lanes passed");
     }
 
     /// Codes of the normalized formats sampled below: every code of up to
@@ -961,7 +1101,7 @@ mod gpu {
             body.push(s_mov_b32(23, 0x80));
             let op: u32 = if lz { 0x27 } else { 0x24 };
             body.extend([0x3C << 26 | op << 18 | 0x108, 1 | 3 << 16 | 5 << 21]);
-            let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {});
+            let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, false, |_| {});
 
             let width = (80 >> mip) as u32;
             let w = width as f32;

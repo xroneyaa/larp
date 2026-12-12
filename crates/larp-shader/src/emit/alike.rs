@@ -562,13 +562,12 @@ fn rule(
             if alike_nowhere(inst) {
                 return (false, false);
             }
-            let accumulator = match name {
-                "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
-                    matches!(v.dst, Some(Operand::Vector { reg, .. })
-                        if inst.read(Reg::V(reg)).is_some_and(|x| a.holds(x, b)))
-                }
-                _ => true,
-            };
+            // Uniform newly written bits do not imply a uniform full VGPR
+            // when an f16/integer16 write preserves the other half.
+            let reads_dst = super::made::partial(name)
+                || matches!(name, "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32");
+            let accumulator = !reads_dst || matches!(v.dst, Some(Operand::Vector { reg, .. })
+                if inst.read(Reg::V(reg)).is_some_and(|x| a.holds(x, b)));
             let lane_bit = if name == "v_cndmask_b32" || name.contains("_co_ci_") {
                 matches!(v.src.get(2), Some(Operand::Scalar { code, .. })
                     if inst.read(Reg::S(*code)).is_some_and(mask_alike))
@@ -694,6 +693,22 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let a = find(&p, &st, &own(&p)).unwrap();
         (p, st, a)
+    }
+
+    #[test]
+    fn preserved_half_is_alike_only_with_an_alike_old_destination() {
+        for wave64 in [false, true] { for uniform_dst in [false, true] {
+            let mut words = Vec::new();
+            if uniform_dst { words.push(vop1(V_MOV_B32, 0, int(0))); }
+            words.extend([vop1(0x0A, 0, 242), S_ENDPGM]);
+            let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let p = crate::ir::build(&bytes, wave64, 8).expect("partial-write IR");
+            let st = structure::structure(&p).expect("partial-write structure");
+            let a = find(&p, &st, &[]).expect("partial-write analysis");
+            let inst = &p.blocks[0].insts[usize::from(uniform_dst)];
+            assert_eq!(inst.name(), "v_cvt_f16_f32");
+            assert_eq!(a.holds(inst.write(Reg::V(0)).unwrap(), 0), uniform_dst);
+        }}
     }
 
     fn block_at(p: &Program, offset: usize) -> usize {

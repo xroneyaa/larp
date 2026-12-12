@@ -1574,9 +1574,20 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
+                        && !name.starts_with("v_div_fmas")
                         && !name.contains("lane") =>
                 {
-                    v.src.clone()
+                    // A partial write also reads its old destination: identical
+                    // new low bits do not make differing preserved high bits uniform.
+                    let reads_dst = super::made::partial(name) || matches!(
+                        name,
+                        "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" | "v_fmac_f16" | "v_mac_f16" | "v_swap_b32" | "v_swap_b16"
+                    ) || name.starts_with("v_dot");
+                    let mut ops = v.src.clone();
+                    if reads_dst && let Some(dst) = v.dst {
+                        ops.push(dst);
+                    }
+                    ops
                 }
                 _ => continue,
             };
@@ -1586,14 +1597,22 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
             let alike = ops.iter().all(|op| match *op {
                 Operand::Vector { reg, .. } => {
                     // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
+                    let read: Vec<Value> = inst
+                        .reads
+                        .iter()
+                        .filter(|r| matches!(r.0, Reg::V(x) if x >= reg))
+                        .map(|r| r.1)
+                        .collect();
                     !read.is_empty() && read.iter().all(|x| same.contains(x))
                 }
                 // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                Operand::Scalar { code, dwords } if code != NULL => {
+                    (code..code.saturating_add(dwords)).all(|c| {
+                        inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                    })
                 }
+                // VCCZ/EXECZ/SCC/LDS_DIRECT and interpolation attributes are not lane-uniform.
+                Operand::Const(251..=254) | Operand::Attr { .. } => false,
                 _ => true,
             });
             if alike {
@@ -11437,11 +11456,22 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some((rows, banks)) = masks {
-            // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // Destination masks number rows across the guest wave64, even
+            // when DPP is half-local and needs no cross-half exchange. Source
+            // lane addressing above must still use host lanes (0..31).
+            let clane = if self.exchange.is_some() {
+                self.console_lane()
+            } else if self.halves.is_some() {
+                let thread = self.console_thread();
+                let mask = k(self, 63);
+                self.s.m.bin(self.s.entry, Bin::And, thread, mask)
+            } else {
+                lane
+            };
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let ri = self.s.m.bin(c, Bin::LShr, clane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
-            let bi = self.s.m.bin(c, Bin::LShr, lane, two);
+            let bi = self.s.m.bin(c, Bin::LShr, clane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
             let (rm, bm) = (k(self, u32::from(rows)), k(self, u32::from(banks)));
             let rb = self.s.m.bin(c, Bin::LShr, rm, ri);
@@ -17687,6 +17717,73 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn lane_uniform_keeps_preserved_half_dependencies() {
+        for wave64 in [false, true] { for uniform_dst in [false, true] {
+            let mut words = Vec::new();
+            if uniform_dst { words.push(vop1(1, 0, 128)); }
+            words.extend([vop1(0x0A, 0, 242), S_ENDPGM]); // uniform low f16, high half preserved
+            let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let p = crate::ir::build(&bytes, wave64, 8).expect("partial-write IR");
+            let st = crate::structure::structure(&p).expect("partial-write structure");
+            let uniform = super::lane_uniform(&p, &st, &vec![true; p.blocks.len()]);
+            let inst = &p.blocks[0].insts[usize::from(uniform_dst)];
+            assert_eq!(inst.name(), "v_cvt_f16_f32");
+            let value = inst.writes.iter().find(|w| w.0 == crate::ir::Reg::V(0)).unwrap().1;
+            assert_eq!(uniform.contains(&value), uniform_dst,
+                "wave64={wave64}, uniform destination={uniform_dst}");
+        }}
+    }
+
+    #[test]
+    fn lane_uniform_tracks_accumulators_including_legacy_mac() {
+        for wave64 in [false, true] {
+            for op in [0x2B, 0x1F, 0x06, 0x36] {
+                for uniform_dst in [false, true] {
+                    let mut words = vec![vop1(1, 1, 242)];
+                    if uniform_dst { words.push(vop1(1, 0, 242)); }
+                    words.extend([vop2(op, 0, 1, 242), S_ENDPGM]);
+                    let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+                    let p = crate::ir::build(&bytes, wave64, 8).expect("accumulator IR");
+                    let st = crate::structure::structure(&p).expect("accumulator structure");
+                    let uniform = super::lane_uniform(&p, &st, &vec![true; p.blocks.len()]);
+                    let inst = &p.blocks[0].insts[if uniform_dst { 2 } else { 1 }];
+                    assert!(matches!(inst.name(), "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" | "v_fmac_f16"));
+                    let value = inst.writes.iter().find(|w| w.0 == crate::ir::Reg::V(0)).expect("VGPR output").1;
+                    assert_eq!(uniform.contains(&value), uniform_dst,
+                        "{}, wave64={wave64}, uniform destination={uniform_dst}", inst.name());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lane_uniform_rejects_v_fmac_with_per_lane_accumulator() {
+        // v_fmac_f32 v0, s0, v1 (VOP2 opcode 0x2b): v0 is an implicit VGPR read
+        // (initial per-lane thread ID). Even if src0/src1 were uniform, v0 is
+        // per-lane so the output of v_fmac_f32 must NOT be marked wave-uniform.
+        // Here: v_mov_b32 v1, 1.0 (uniform); v_fmac_f32 v0, 1.0, v1; s_endpgm
+        // VOP1 v_mov_b32 v1, 1.0 (inline const 0xf2 = 242):
+        let mov_uniform = vop1(0x001, 1, 242);
+        // VOP2 v_fmac_f32 v0, 1.0 (242), v1:
+        let fmac = vop2(0x2b, 0, 1, 242);
+        let bytes: Vec<u8> = [mov_uniform, fmac, S_ENDPGM]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let program = crate::ir::build(&bytes, true, 8).expect("ir");
+        let st = crate::structure::structure(&program).expect("structure");
+        let all = vec![true; program.blocks.len()];
+        let uniform = super::lane_uniform(&program, &st, &all);
+        let mov_val = program.blocks[0].insts[0].writes[0].1;
+        let fmac_val = program.blocks[0].insts[1].writes[0].1;
+        assert!(uniform.contains(&mov_val), "v_mov_b32 of constant should be uniform");
+        assert!(
+            !uniform.contains(&fmac_val),
+            "v_fmac_f32 reading per-lane accumulator v0 must not be marked uniform"
+        );
     }
 }
 
