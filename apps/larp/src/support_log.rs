@@ -33,6 +33,8 @@ const MAX_COLLISION: u16 = 9_999;
 // avoids enabling an otherwise unused Windows API module.
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_SHARE_READ: u32 = 0x1;
+const FILE_SHARE_WRITE: u32 = 0x2;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
@@ -283,8 +285,11 @@ fn outside_repo(path: &Path) -> io::Result<()> {
 
 fn pin_directory(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
+        // Query attributes without requiring directory-list permission. Allow
+        // ordinary ancestor users (Explorer/indexers) to retain write handles;
+        // omit delete sharing only to pin against rename/removal during cleanup.
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     let metadata = file.metadata()?;
