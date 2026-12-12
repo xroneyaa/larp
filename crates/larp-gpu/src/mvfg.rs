@@ -145,11 +145,23 @@ unsafe impl Sync for Shared {}
 
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
-    SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+    SHARED
+        .get_or_init(|| {
+            let host = crate::host::host().ok_or("no host device")?;
+            Shared::new(device, prep_tiled(host.is_discrete_nvidia(), crate::host::on_wine()))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Only the measured native NVIDIA path uses shared PREP samples. Other
+/// vendors and Wine retain the original texture-load path until validated.
+fn prep_tiled(nvidia: bool, wine: bool) -> bool {
+    cfg!(target_os = "windows") && nvidia && !wine
 }
 
 impl Shared {
-    fn new(device: &ID3D12Device) -> Result<Shared, String> {
+    fn new(device: &ID3D12Device, tiled: bool) -> Result<Shared, String> {
         let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
             NumDescriptors: count,
@@ -217,7 +229,8 @@ impl Shared {
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
+            let prep = if pass == PREP && tiled { "#define PREP_TILED\n" } else { "" };
+            let source = format!("#define PASS {pass}\n{prep}{SOURCE}");
             let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
             // SAFETY: the description points at the live code and root signature through the call.
@@ -231,7 +244,11 @@ impl Shared {
             .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
             pipelines.push(pso);
         }
-        tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
+        tracing::info!(
+            ms = started.elapsed().as_millis() as u64,
+            tiled_prep = tiled,
+            "MVFG frame generation: {PASSES} passes compiled"
+        );
         // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
@@ -671,4 +688,28 @@ pub(crate) fn interface(
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod gpu_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_prep_samples_are_gated_to_measured_native_nvidia() {
+        for (nvidia, wine) in [(false, false), (false, true), (true, true)] {
+            assert!(!prep_tiled(nvidia, wine));
+        }
+        assert_eq!(prep_tiled(true, false), cfg!(target_os = "windows"));
+    }
+
+    #[test]
+    fn both_prep_paths_compile_with_system_fxc() {
+        for define in ["", "#define PREP_TILED\n"] {
+            crate::host::compile(&format!("#define PASS 1\n{define}{SOURCE}"),
+                windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("MVFG PREP FXC");
+        }
+    }
 }

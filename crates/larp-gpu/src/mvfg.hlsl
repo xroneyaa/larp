@@ -69,8 +69,26 @@ float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscal
 float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
 
 #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
-[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+// Stage the 8x8 group's two-texel halo once. Adjacent pixels reuse the
+// same depth and motion, without changing sample order or edge decisions.
+#ifdef PREP_TILED
+groupshared float3 prep_samples[144];
+#endif
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID,
+                              uint3 group : SV_GroupID,
+                              uint3 local : SV_GroupThreadID,
+                              uint lane : SV_GroupIndex)
 {
+#ifdef PREP_TILED
+    for (uint i = lane; i < 144u; i += 64u)
+    {
+        const int2 q = int2(group.xy * 8u) + int2(i % 12u, i / 12u) - 2;
+        prep_samples[i] = float3(mB(q), rzB(q));
+    }
+    // Every lane, including padded edge lanes, must finish the shared loads.
+    GroupMemoryBarrierWithGroupSync();
+    const uint center = (local.y + 2u) * 12u + local.x + 2u;
+#endif
     const int2 o = int2(id.xy);
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
@@ -79,12 +97,21 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
     for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx)
         {
+#ifdef PREP_TILED
+            const float3 cached = prep_samples[int(center) + dy * 12 + dx];
+            const float d = cached.z;
+#else
             const int2 q = o + int2(dx, dy);
             const float d = rzB(q);
+#endif
             if (d > bd)
             {
                 bd = d;
+#ifdef PREP_TILED
+                bm = cached.xy;
+#else
                 bm = mB(q);
+#endif
             }
         }
     // An object's edge texels carry a mix of its motion and the background's; they scattered half-way into the gap
@@ -99,9 +126,16 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
         float2 fm = float2(0.0, 0.0);
         for (int i = 0; i < 17; ++i)
         {
-            const int2 q = o + (i == 0 ? int2(0, 0) : DIRS[(i - 1) & 7] * (1 + ((i - 1) >> 3)));
+            const int2 off = i == 0 ? int2(0, 0) : DIRS[(i - 1) & 7] * (1 + ((i - 1) >> 3));
+#ifdef PREP_TILED
+            const float3 cached = prep_samples[int(center) + off.y * 12 + off.x];
+            ms[i] = cached.xy;
+            ds[i] = cached.z;
+#else
+            const int2 q = o + off;
             ms[i] = mB(q);
             ds[i] = rzB(q);
+#endif
             if (i > 0 && max(ds[i], 0.0) < fd)
             {
                 fd = max(ds[i], 0.0);
