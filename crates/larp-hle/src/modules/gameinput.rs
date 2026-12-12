@@ -249,6 +249,245 @@ impl PadState {
                 .iter()
                 .any(|v| v.abs() > 0.25)
     }
+
+    fn axes(&self) -> [f32; 6] {
+        [self.left_trigger, self.right_trigger, self.left_x, self.left_y, self.right_x, self.right_y]
+    }
+
+    /// Releases, small drift, and an unchanged held control do not take
+    /// ownership back from a more recently used keyboard or mouse.
+    fn new_activity(&self, before: &Self, anchor: &[f32; 6]) -> bool {
+        self.buttons & !before.buttons != 0
+            || self.axes().into_iter().zip(before.axes()).zip(anchor).any(|((value, old), anchor)| {
+                value.abs() > 0.25 && (old.abs() <= 0.25 || (value - anchor).abs() >= 0.1)
+            })
+    }
+}
+
+/// The host device last used, for live automatic prompt selection.
+/// This describes host input, not the stand-in gamepad exposed to the title.
+/// Inspired by skuza-oss/vodka's LastInput API (GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastInput {
+    KeyboardMouse,
+    Pad,
+    PlayStationPad,
+}
+
+impl LastInput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::KeyboardMouse => 1,
+            Self::Pad => 2,
+            Self::PlayStationPad => 3,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyboardMouse),
+            2 => Some(Self::Pad),
+            3 => Some(Self::PlayStationPad),
+            _ => None,
+        }
+    }
+}
+
+// Low two bits: LastInput; upper bits: publication generation. A new mouse
+// event must be observable even when the previous source was already KBM.
+static LAST_INPUT: AtomicU64 = AtomicU64::new(0);
+
+/// A cached, non-blocking snapshot; `None` only before host input is sampled.
+/// An empty host snapshot selects keyboard/mouse even after a pad was used.
+pub fn last_input() -> Option<LastInput> {
+    LastInput::from_code((LAST_INPUT.load(Ordering::Relaxed) & 3) as u8)
+}
+
+fn next_input(before: u64, input: LastInput) -> u64 {
+    (before.wrapping_add(4) & !3) | u64::from(input.code())
+}
+
+fn publish_input(state: &AtomicU64, sampled: u64, input: LastInput) {
+    // A foreground mouse event arriving during host sampling wins over the
+    // older pad snapshot, even when both snapshots previously selected KBM.
+    let _ = state.compare_exchange(sampled, next_input(sampled, input), Ordering::Relaxed, Ordering::Relaxed);
+}
+
+pub(super) fn note_keyboard_mouse() {
+    let _ = LAST_INPUT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |before| {
+        Some(next_input(before, LastInput::KeyboardMouse))
+    });
+}
+
+/// A real host sample before scripts or keyboard mappings are added.
+/// A remapper's host-visible pad still counts as a host pad.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HostPad {
+    state: PadState,
+    input: LastInput,
+}
+
+#[derive(Default)]
+struct PromptInput {
+    pads: [Option<HostPad>; PADS],
+    axis_anchor: [[f32; 6]; PADS],
+    keys: Vec<u8>,
+    owner: Option<usize>,
+}
+
+impl PromptInput {
+    fn poll(
+        &mut self,
+        pads: [Option<HostPad>; PADS],
+        keys: &[KeyState],
+        previous: Option<LastInput>,
+    ) -> LastInput {
+        let key_pressed = keys.iter().any(|key| !self.keys.contains(&key.virtual_key));
+        self.keys.clear();
+        self.keys.extend(keys.iter().map(|key| key.virtual_key));
+        let mut changed = None;
+        for (slot, pad) in pads.iter().enumerate() {
+            let Some(pad) = pad else {
+                self.axis_anchor[slot] = [0.0; 6];
+                continue;
+            };
+            let before = self.pads[slot].filter(|before| before.input == pad.input);
+            let active = before.is_none_or(|before| pad.state.new_activity(&before.state, &self.axis_anchor[slot]));
+            if active {
+                self.axis_anchor[slot] = pad.state.axes();
+                if pad.state.pressed() && changed.is_none() {
+                    changed = Some(slot);
+                }
+            } else {
+                // Reset resting axes; retain the last meaningful off-centre
+                // sample so slow deliberate movement accumulates past jitter.
+                for (anchor, value) in self.axis_anchor[slot].iter_mut().zip(pad.state.axes()) {
+                    if value.abs() <= 0.25 { *anchor = value; }
+                }
+            }
+        }
+        self.pads = pads;
+        if previous == Some(LastInput::KeyboardMouse) {
+            self.owner = None;
+        }
+        if pads.iter().all(Option::is_none) || key_pressed {
+            self.owner = None;
+            return LastInput::KeyboardMouse;
+        }
+        if let Some(slot) = changed {
+            self.owner = Some(slot);
+            return pads[slot].unwrap().input;
+        }
+        if previous.is_none()
+            || previous != Some(LastInput::KeyboardMouse)
+                && self.owner.is_none_or(|slot| pads[slot].is_none_or(|pad| Some(pad.input) != previous))
+        {
+            let slot = pads.iter().position(Option::is_some).unwrap();
+            self.owner = Some(slot);
+            return pads[slot].unwrap().input;
+        }
+        previous.unwrap_or(LastInput::KeyboardMouse)
+    }
+}
+
+#[cfg(test)]
+mod prompt_input_tests {
+    use super::*;
+
+    fn host(input: LastInput, state: PadState) -> Option<HostPad> {
+        Some(HostPad { state, input })
+    }
+
+    fn pressed(input: LastInput, button: u32) -> Option<HostPad> {
+        host(input, PadState { buttons: button, ..Default::default() })
+    }
+
+    #[test]
+    fn prompt_input_disconnect_and_idle_reconnect_follow_real_host_samples() {
+        use LastInput::{KeyboardMouse, Pad, PlayStationPad};
+        let mut input = PromptInput::default();
+        assert_eq!(input.poll([None; PADS], &[], None), KeyboardMouse);
+        // An idle hotplug does not steal the keyboard/mouse's turn.
+        let idle = [host(PlayStationPad, PadState::default()), None, None, None];
+        assert_eq!(input.poll(idle, &[], Some(KeyboardMouse)), KeyboardMouse);
+        let down = [pressed(PlayStationPad, A), None, None, None];
+        assert_eq!(input.poll(down, &[], Some(KeyboardMouse)), PlayStationPad);
+        // Host samples are empty even if a script/fallback is still presented
+        // to the title as a connected stand-in gamepad.
+        assert_eq!(input.poll([None; PADS], &[], Some(PlayStationPad)), KeyboardMouse);
+        assert_eq!(input.poll(idle, &[], Some(KeyboardMouse)), KeyboardMouse);
+        assert_eq!(input.poll(down, &[], Some(KeyboardMouse)), PlayStationPad);
+        // On the initial sample only, an idle pad can supply the startup look.
+        let mut initial = PromptInput::default();
+        assert_eq!(initial.poll([None, host(Pad, PadState::default()), None, None], &[], None), Pad);
+    }
+
+    #[test]
+    fn prompt_input_keeps_the_remaining_pads_family_on_partial_disconnect() {
+        use LastInput::{KeyboardMouse, Pad, PlayStationPad};
+        let mut input = PromptInput::default();
+        let both = [pressed(Pad, A), host(PlayStationPad, PadState::default()), None, None];
+        assert_eq!(input.poll(both, &[], None), Pad);
+        let ps_used = [both[0], pressed(PlayStationPad, B), None, None];
+        assert_eq!(input.poll(ps_used, &[], Some(Pad)), PlayStationPad);
+        assert_eq!(input.poll([None, ps_used[1], None, None], &[], Some(PlayStationPad)), PlayStationPad);
+        // The selected pad is gone, but a different real pad is still there.
+        assert_eq!(input.poll([host(Pad, PadState::default()), None, None, None], &[], Some(PlayStationPad)), Pad);
+        assert_eq!(input.poll([None; PADS], &[], Some(Pad)), KeyboardMouse);
+    }
+
+    #[test]
+    fn prompt_input_held_controls_releases_and_drift_do_not_steal_keyboard_priority() {
+        use LastInput::{KeyboardMouse, Pad};
+        let mut input = PromptInput::default();
+        let down = [pressed(Pad, A), None, None, None];
+        assert_eq!(input.poll(down, &[], None), Pad);
+        // A foreground mouse event can replace the published source between polls.
+        assert_eq!(input.poll(down, &[], Some(KeyboardMouse)), KeyboardMouse);
+        let released = [host(Pad, PadState::default()), None, None, None];
+        assert_eq!(input.poll(released, &[], Some(KeyboardMouse)), KeyboardMouse);
+        let drift = [host(Pad, PadState { left_x: 0.1, ..Default::default() }), None, None, None];
+        assert_eq!(input.poll(drift, &[], Some(KeyboardMouse)), KeyboardMouse);
+        let moved = [host(Pad, PadState { left_x: 0.6, ..Default::default() }), None, None, None];
+        assert_eq!(input.poll(moved, &[], Some(KeyboardMouse)), Pad);
+        let jitter = [host(Pad, PadState { left_x: 0.6002, ..Default::default() }), None, None, None];
+        assert_eq!(input.poll(jitter, &[], Some(KeyboardMouse)), KeyboardMouse);
+        // Small deliberate steps accumulate from the last meaningful sample.
+        for x in [0.63, 0.66, 0.69] {
+            let small = [host(Pad, PadState { left_x: x, ..Default::default() }), None, None, None];
+            assert_eq!(input.poll(small, &[], Some(KeyboardMouse)), KeyboardMouse);
+        }
+        let slow_move = [host(Pad, PadState { left_x: 0.72, ..Default::default() }), None, None, None];
+        assert_eq!(input.poll(slow_move, &[], Some(KeyboardMouse)), Pad);
+        assert_eq!(input.poll(down, &[], Some(KeyboardMouse)), Pad);
+    }
+
+    #[test]
+    fn prompt_input_fresh_keys_win_ties_but_held_keys_allow_a_new_pad_press() {
+        use LastInput::{KeyboardMouse, Pad};
+        let mut input = PromptInput::default();
+        let key = [KeyState { virtual_key: b'W', ..Default::default() }];
+        let down = [pressed(Pad, A), None, None, None];
+        // Polling cannot order simultaneous host edges: a new key wins the tie.
+        assert_eq!(input.poll(down, &key, None), KeyboardMouse);
+        assert_eq!(input.poll(down, &key, Some(KeyboardMouse)), KeyboardMouse);
+        let new_button = [pressed(Pad, A | B), None, None, None];
+        assert_eq!(input.poll(new_button, &key, Some(KeyboardMouse)), Pad);
+        assert_eq!(input.poll(new_button, &[], Some(Pad)), Pad);
+    }
+
+    #[test]
+    fn prompt_input_publication_preserves_a_newer_mouse_event() {
+        let sampled = next_input(0, LastInput::KeyboardMouse);
+        let published = AtomicU64::new(sampled);
+        // The source value is unchanged but its event generation is newer.
+        published.store(next_input(sampled, LastInput::KeyboardMouse), Ordering::Relaxed);
+        publish_input(&published, sampled, LastInput::Pad);
+        assert_eq!(LastInput::from_code((published.load(Ordering::Relaxed) & 3) as u8), Some(LastInput::KeyboardMouse));
+        let sampled = published.load(Ordering::Relaxed);
+        publish_input(&published, sampled, LastInput::Pad);
+        assert_eq!(LastInput::from_code((published.load(Ordering::Relaxed) & 3) as u8), Some(LastInput::Pad));
+    }
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
@@ -268,9 +507,15 @@ impl PadActivity {
 
     fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
 
+    #[cfg(test)]
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
+        self.maps_keys_after_input(mode, ever_used, now, None)
+    }
+
+    fn maps_keys_after_input(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64, input: Option<LastInput>) -> bool {
         match mode {
-            mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
+            mouse::ControlsMode::Auto => input == Some(LastInput::KeyboardMouse)
+                || !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
             mouse::ControlsMode::Mnk => true,
             // Preserve the legacy keyboard stand-in in pad mode.
             mouse::ControlsMode::Pad => !ever_used,
@@ -281,7 +526,7 @@ impl PadActivity {
 static ACTIVITY: PadActivity = PadActivity::new();
 
 fn maps_keys() -> bool {
-    ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+    ACTIVITY.maps_keys_after_input(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now(), last_input())
 }
 
 #[cfg(test)]
@@ -294,6 +539,9 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     assert!(activity.maps_keys(Auto, false, 10));
     activity.observe(0, &pressed, 100);
     assert!(!activity.maps_keys(Auto, true, 101));
+    assert!(activity.maps_keys_after_input(Auto, true, 101, Some(LastInput::KeyboardMouse)));
+    assert!(!activity.maps_keys_after_input(Auto, true, 101, Some(LastInput::Pad)));
+    assert!(!activity.maps_keys_after_input(Pad, true, 101, Some(LastInput::KeyboardMouse)));
     assert!(activity.maps_keys(Mnk, true, 101));
     // Polling a held, unchanged packet renews its priority.
     activity.observe(0, &pressed, 290_100);
@@ -379,6 +627,9 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// The last sample before scripts or mappings, from the same `pad` call.
+    /// Sources without actual host pads leave this empty.
+    fn host_pad(&self, _slot: usize) -> Option<HostPad> { None }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// What sets a pad's motor speeds on the host (slot; low frequency,
@@ -812,6 +1063,7 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    prompt_input: PromptInput,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -868,6 +1120,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                prompt_input: PromptInput::default(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -928,11 +1181,13 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let previous_input = LAST_INPUT.load(Ordering::Relaxed);
+        let (pads, host_pads, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let host_pads = std::array::from_fn(|slot| source.host_pad(slot));
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
@@ -944,7 +1199,7 @@ impl Hub {
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            (pads, host_pads, keys)
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
@@ -952,7 +1207,7 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
+        let events = self.state().poll(&self.devices, pads, host_pads, keys, blocked, previous_input);
         stats::polled();
         self.deliver(events);
     }
@@ -997,9 +1252,13 @@ impl State {
         &mut self,
         devices: &[Device; DEVICES],
         mut pads: [Option<PadState>; PADS],
+        host_pads: [Option<HostPad>; PADS],
         mut keys: Vec<KeyState>,
         blocked: bool,
+        previous_input: u64,
     ) -> Vec<Event> {
+        let input = self.prompt_input.poll(host_pads, &keys, LastInput::from_code((previous_input & 3) as u8));
+        publish_input(&LAST_INPUT, previous_input, input);
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if blocked {
@@ -1772,10 +2031,12 @@ mod host {
     pub(super) struct Host {
         packets: Packets,
         ps_cache: Vec<(u64, PadState)>,
+        host_pads: [Option<HostPad>; PADS],
     }
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            self.host_pads[slot] = None;
             // The slots are asked about once here, so that the first poll
             // sees the pads there are, then by a thread of their own.
             static EMPTY: std::sync::Once = std::sync::Once::new();
@@ -1809,6 +2070,7 @@ mod host {
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
                     let pad = convert(&state.Gamepad);
                     self.packets.read(slot, state.dwPacketNumber, down, &pad);
+                    self.host_pads[slot] = Some(HostPad { state: pad, input: LastInput::Pad });
                     return Some(pad);
                 }
                 CONNECTED[slot].store(false, Ordering::Relaxed);
@@ -1821,10 +2083,15 @@ mod host {
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
+                self.host_pads[slot] = Some(HostPad { state: ps_pad, input: LastInput::PlayStationPad });
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);
             None
+        }
+
+        fn host_pad(&self, slot: usize) -> Option<HostPad> {
+            self.host_pads[slot]
         }
 
         fn keys(&mut self) -> Vec<KeyState> {

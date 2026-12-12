@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, HostPad, LastInput, host, lock,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -134,6 +134,7 @@ api! {
     open_gamepad: c"SDL_OpenGamepad" => unsafe extern "C" fn(u32) -> Gamepad,
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
+    gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
@@ -207,6 +208,22 @@ unsafe fn text(s: *const c_char) -> String {
     }
 }
 
+/// SDL_GamepadType's PlayStation families (SDL3/SDL_gamepad.h).
+fn pad_input(kind: c_int) -> LastInput {
+    if matches!(kind, 4..=6) { LastInput::PlayStationPad } else { LastInput::Pad }
+}
+
+#[cfg(test)]
+#[test]
+fn prompt_family_uses_sdl_type_not_display_name() {
+    for kind in [4, 5, 6] {
+        assert_eq!(pad_input(kind), LastInput::PlayStationPad);
+    }
+    for kind in [0, 1, 2, 3, 7, 8, 9, 10, 11, 12, -1] {
+        assert_eq!(pad_input(kind), LastInput::Pad);
+    }
+}
+
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
@@ -215,6 +232,7 @@ struct Snapshot {
     down: u32,
     /// The changes of the slot's state the thread has seen.
     changes: u32,
+    input: LastInput,
 }
 
 /// Between the thread and the source.
@@ -229,16 +247,23 @@ struct Shared {
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    host_pads: [Option<HostPad>; PADS],
 }
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
         let Some(pad) = lock(&self.shared.pads)[slot] else {
+            self.host_pads[slot] = None;
             self.packets.gone(slot);
             return None;
         };
         self.packets.read(slot, pad.changes, pad.down, &pad.state);
+        self.host_pads[slot] = Some(HostPad { state: pad.state, input: pad.input });
         Some(pad.state)
+    }
+
+    fn host_pad(&self, slot: usize) -> Option<HostPad> {
+        self.host_pads[slot]
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
@@ -273,6 +298,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
             Ok(Box::new(Sdl {
                 shared,
                 packets: Packets::default(),
+                host_pads: [None; PADS],
             }))
         }
         Ok(Err(why)) => Err(why),
@@ -322,6 +348,7 @@ struct Pad {
     gamepad: Gamepad,
     name: String,
     raw: Raw,
+    input: LastInput,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
 }
@@ -440,15 +467,15 @@ impl Thread<'_> {
 
     /// Closes the pads that went, opens those that came.
     fn plug(&mut self) {
-        let Some(listed) = self.api.gamepads() else {
-            return;
-        };
+        let listed = self.api.gamepads();
         for slot in 0..PADS {
             let Some(pad) = &self.pads[slot] else {
                 continue;
             };
             // SAFETY: an open gamepad.
-            if listed.contains(&pad.id) && unsafe { (self.api.gamepad_connected)(pad.gamepad) } {
+            if listed.as_ref().is_none_or(|ids| ids.contains(&pad.id))
+                && unsafe { (self.api.gamepad_connected)(pad.gamepad) }
+            {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
@@ -457,6 +484,9 @@ impl Thread<'_> {
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
         }
+        // Enumeration failure is not evidence that every pad disconnected,
+        // but a failed per-device connection check above still clears a slot.
+        let Some(listed) = listed else { return };
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
             if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
@@ -478,6 +508,8 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
+            // SAFETY: an open gamepad, classified by SDL rather than its display name.
+            let input = pad_input(unsafe { (self.api.gamepad_type)(gamepad) });
             tracing::info!(slot, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
@@ -485,6 +517,7 @@ impl Thread<'_> {
                 gamepad,
                 name,
                 raw,
+                input,
                 rumble: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
@@ -492,6 +525,7 @@ impl Thread<'_> {
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
+                input,
             });
         }
     }
@@ -511,6 +545,7 @@ impl Thread<'_> {
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
+                    input: pad.input,
                 });
             }
         }
@@ -588,6 +623,25 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_prompt_snapshot_clears_when_sdl_slot_disappears() {
+        let shared = Arc::new(Shared {
+            pads: Mutex::new([Some(Snapshot {
+                state: PadState::default(),
+                down: 0,
+                changes: 1,
+                input: LastInput::PlayStationPad,
+            }), None, None, None]),
+            rumble: Mutex::new([None; PADS]),
+        });
+        let mut source = Sdl { shared: shared.clone(), packets: Packets::default(), host_pads: [None; PADS] };
+        assert!(source.pad(0).is_some());
+        assert_eq!(source.host_pad(0).unwrap().input, LastInput::PlayStationPad);
+        lock(&shared.pads)[0] = None;
+        assert!(source.pad(0).is_none());
+        assert!(source.host_pad(0).is_none());
+    }
 
     #[test]
     fn touchpad_click_and_back_both_map_to_view() {

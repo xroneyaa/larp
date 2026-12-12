@@ -2579,6 +2579,32 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
 }
 
 #[cfg(windows)]
+fn prompt_input_message(message: u32, wparam: usize, lparam: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    match message {
+        wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => lparam & (1 << 30) == 0,
+        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN => true,
+        wm::WM_MOUSEWHEEL => (wparam >> 16) as u16 != 0,
+        // WM_MOUSEMOVE can come from ClipCursor/SetCursorPos, not a user.
+        _ => false,
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn prompt_messages_ignore_cursor_warps_releases_and_key_repeats() {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    assert!(prompt_input_message(wm::WM_KEYDOWN, b'W' as usize, 0));
+    assert!(prompt_input_message(wm::WM_LBUTTONDOWN, 0, 0));
+    assert!(prompt_input_message(wm::WM_MOUSEWHEEL, 120 << 16, 0));
+    assert!(!prompt_input_message(wm::WM_MOUSEWHEEL, 0, 0));
+    assert!(!prompt_input_message(wm::WM_KEYDOWN, b'W' as usize, 1 << 30));
+    assert!(!prompt_input_message(wm::WM_LBUTTONUP, 0, 0));
+    assert!(!prompt_input_message(wm::WM_MOUSEMOVE, 0, 0));
+    assert!(!prompt_input_message(wm::WM_SETCURSOR, 0, 0));
+}
+
+#[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
@@ -2590,6 +2616,12 @@ pub fn handle_window_message(
     reconcile_thread_cursor();
 
     let target = hwnd as usize;
+    if target != 0
+        && prompt_input_message(message, wparam, lparam)
+        && unsafe { wm::GetForegroundWindow() == hwnd }
+    {
+        super::note_keyboard_mouse();
+    }
     let cleared_raw_target = if matches!(message, wm::WM_DESTROY | wm::WM_NCDESTROY) {
         clear_raw_input_hwnd(target)
     } else {
@@ -2871,10 +2903,16 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-            if !owns_capture(target) {
-                return false;
-            }
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
+                if dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 2
+                    && target != 0
+                    && unsafe { wm::GetForegroundWindow() == hwnd }
+                {
+                    super::note_keyboard_mouse();
+                }
+                if !owns_capture(target) {
+                    return false;
+                }
                 // Relative motion
                 RAW_DX.fetch_add(dx, Ordering::Relaxed);
                 RAW_DY.fetch_add(dy, Ordering::Relaxed);

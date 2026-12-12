@@ -280,6 +280,9 @@ impl Source for Scripted {
         self.advance();
         Some(self.over(host.unwrap_or_default()))
     }
+    fn host_pad(&self, slot: usize) -> Option<super::HostPad> {
+        self.host.host_pad(slot)
+    }
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()
     }
@@ -397,6 +400,33 @@ mod tests {
             sticks: [None; 2],
             triggers: [None; 2],
         }
+    }
+
+    #[test]
+    fn a_script_only_gamepad_is_not_a_host_prompt_source() {
+        let mut s = scripted("0s down A\n");
+        let pad = s.pad(0).expect("the script supplies a stand-in gamepad");
+        assert_ne!(pad.buttons & A, 0);
+        assert!(s.host_pad(0).is_none());
+    }
+
+    #[test]
+    fn script_input_does_not_replace_the_hosts_prompt_sample() {
+        struct RealPad(PadState);
+        impl Source for RealPad {
+            fn pad(&mut self, _: usize) -> Option<PadState> { Some(self.0) }
+            fn host_pad(&self, _: usize) -> Option<super::super::HostPad> {
+                Some(super::super::HostPad { state: self.0, input: super::super::LastInput::PlayStationPad })
+            }
+            fn keys(&mut self) -> Vec<super::super::KeyState> { Vec::new() }
+            fn rumbler(&self) -> super::super::Rumbler { Box::new(|_, _, _| {}) }
+        }
+        let mut s = scripted("0s down A\n");
+        let physical = PadState { buttons: B, ..Default::default() };
+        s.host = Box::new(RealPad(physical));
+        assert_eq!(s.pad(0).unwrap().buttons, A | B);
+        assert_eq!(s.host_pad(0).unwrap().state, physical);
+        assert_eq!(s.host_pad(0).unwrap().input, super::super::LastInput::PlayStationPad);
     }
 
     #[test]
