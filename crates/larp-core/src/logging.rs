@@ -61,6 +61,15 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
 };
 
 pub fn init() {
+    init_with_ansi(true);
+}
+
+/// The same build-configured filter, without terminal color escapes in a text log.
+pub fn init_plain() {
+    init_with_ansi(false);
+}
+
+fn init_with_ansi(ansi: bool) {
     let filter = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
@@ -71,6 +80,7 @@ pub fn init() {
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
+                .with_ansi(ansi)
                 .with_target(true)
                 .with_writer(std::io::stderr),
         )

@@ -28,6 +28,9 @@ tracing.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
 
 [features]
+# Capture ordinary release output to a support text file on Windows. This does
+# not enable the counting allocator, per-command counters or GPU profiling.
+support-log = ["windows-sys/Win32_System_Console"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

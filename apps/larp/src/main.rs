@@ -22,6 +22,8 @@ mod run;
 mod shader;
 mod startup_report;
 mod subrender;
+#[cfg(all(windows, feature = "support-log"))]
+mod support_log;
 mod translate;
 mod ziplogs;
 
@@ -220,11 +222,59 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    // Parse before redirecting only in the support build: utility commands must
+    // keep their normal stdout, and --help must not create or prune logs.
+    #[cfg(all(windows, feature = "support-log"))]
+    let cli = Cli::parse();
+    #[cfg(all(windows, feature = "support-log"))]
+    let session = support_log_requested(&cli.command)
+        .then(support_log::start)
+        .flatten();
     agility::choose();
+    #[cfg(all(windows, feature = "support-log"))]
+    if session.is_some() {
+        larp_core::logging::init_plain();
+    } else {
+        larp_core::logging::init();
+    }
+    #[cfg(not(all(windows, feature = "support-log")))]
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
+    #[cfg(not(all(windows, feature = "support-log")))]
     let cli = Cli::parse();
+    #[cfg(all(windows, feature = "support-log"))]
+    if session.is_some() {
+        eprintln!(
+            "support log: release-level capture; full diagnostics={}, Tracy={}, Aftermath={}",
+            cfg!(feature = "diagnostics"),
+            cfg!(feature = "tracy"),
+            cfg!(feature = "aftermath")
+        );
+    }
+    let result = run_cli(cli);
+    #[cfg(all(windows, feature = "support-log"))]
+    if let Some(session) = &session {
+        // Rust prints a main Result error after local destructors have restored
+        // the console. Record its full chain while the file is still selected.
+        match &result {
+            Ok(()) => eprintln!("support log: command completed successfully"),
+            Err(error) => eprintln!("support log: command failed: {error:#}"),
+        }
+        eprintln!(
+            "support log: end of session ({})",
+            session.path().file_name().unwrap_or_default().to_string_lossy()
+        );
+    }
+    result
+}
+
+#[cfg(all(windows, feature = "support-log"))]
+fn support_log_requested(command: &Command) -> bool {
+    matches!(command, Command::Run { execute: true, .. })
+}
+
+fn run_cli(cli: Cli) -> Result<()> {
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -322,6 +372,27 @@ fn main() -> Result<()> {
 mod tests {
     use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
     use clap::Parser;
+
+    #[cfg(all(windows, feature = "support-log"))]
+    #[test]
+    fn support_logging_only_redirects_executed_game_runs() {
+        for (args, expected) in [
+            (vec!["larp", "run", "game.exe", "--execute"], true),
+            (vec!["larp", "run", "game.exe"], false),
+            (vec!["larp", "config"], false),
+            (vec!["larp", "zip-logs"], false),
+            (vec!["larp", "startup-report"], false),
+            (vec!["larp", "inspect", "game.exe"], false),
+            (vec!["larp", "census", "game.exe"], false),
+            (vec!["larp", "translate", "game.exe"], false),
+            (vec!["larp", "nv-profile"], false),
+        ] {
+            let cli = Cli::try_parse_from(&args).expect("valid utility command");
+            assert_eq!(
+                super::support_log_requested(&cli.command), expected, "{args:?}"
+            );
+        }
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
