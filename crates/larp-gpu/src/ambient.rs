@@ -49,6 +49,9 @@ use windows::core::s;
 
 use crate::host::{HostList, host};
 
+#[cfg(test)]
+mod gpu_tests;
+
 /// Programs of the title the stand-in follows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Role {
@@ -343,11 +346,15 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
-// LDS-tiled gather (CELLS = 576 = 9 * 64 -> 64x fewer global VRAM reads).
+// LDS-tiled gather (CELLS = 9 * 64 tiled cells; group shape only varies below).
 groupshared float4 gs_pos[64];
 groupshared float3 gs_lit[64];
 [RootSignature(RS)]
+#ifdef GATHER_WIDE
+[numthreads(32, 2, 1)]
+#else
 [numthreads(8, 8, 1)]
+#endif
 void gather(uint3 at : SV_DispatchThreadID, uint gid : SV_GroupIndex) {
     bool inside = at.x < PX && at.y < PY;
     float2 size = float2(width, height);
@@ -587,6 +594,17 @@ const POINT_BYTES: u64 = 96 * 54 * 48;
 /// View pairs (depth, image) the pass cycles through in its heap: far more
 /// than the dispatches of the frames in flight.
 const PAIRS: u32 = 256;
+const GATHER_BASE_GROUPS: (u32, u32) = (12, 7);
+const GATHER_WIDE_GROUPS: (u32, u32) = (3, 27);
+
+/// Only the measured native NVIDIA path changes; Wine/other vendors retain stock.
+fn gather_wide(nvidia: bool, wine: bool) -> bool {
+    cfg!(target_os = "windows") && nvidia && !wine
+}
+
+fn gather_groups(wide: bool) -> (u32, u32) {
+    if wide { GATHER_WIDE_GROUPS } else { GATHER_BASE_GROUPS }
+}
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -594,6 +612,7 @@ struct Pass {
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    gather_groups: (u32, u32),
     raise: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     air: ID3D12PipelineState,
@@ -610,10 +629,11 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+fn make(device: &ID3D12Device, wide: bool, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let extra = if part == "GATHER" && wide { "#define GATHER_WIDE\n" } else { "" };
+        let code = crate::host::compile(&format!("#define {part}\n{extra}{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -654,6 +674,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         mean,
         place,
         gather,
+        gather_groups: gather_groups(wide),
         raise,
         reflect,
         air,
@@ -671,7 +692,7 @@ fn pass() -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes))
+        make(&host.device, gather_wide(host.is_discrete_nvidia(), crate::host::on_wine()), |bytes| host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes))
             .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
             .ok()
     })
@@ -881,7 +902,7 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
             Role::Resolve => {
                 if constant == 0.0 {
                     run_buf(&pass.place, 4, 5, 1, &pass.cells);
-                    run_buf(&pass.gather, 12, 7, 1, &pass.points);
+                    run_buf(&pass.gather, pass.gather_groups.0, pass.gather_groups.1, 1, &pass.points);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.raise, of.Width.div_ceil(8) as u32, of.Height.div_ceil(8), 1);
@@ -892,7 +913,7 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
                 // the resolve has gathered them once (skipped in depth-free mode).
                 if !gathered && depth.is_some() {
                     run_buf(&pass.place, 4, 5, 1, &pass.cells);
-                    run_buf(&pass.gather, 12, 7, 1, &pass.points);
+                    run_buf(&pass.gather, pass.gather_groups.0, pass.gather_groups.1, 1, &pass.points);
                 }
                 run(&pass.reflect, of.Width.div_ceil(8) as u32, of.Height.div_ceil(8), 1);
             }
@@ -963,6 +984,31 @@ mod tests {
         assert_eq!(depth_read(DXGI_FORMAT_R11G11B10_FLOAT), None);
     }
 
+    #[test]
+    fn gather_shape_gate_keeps_wine_and_other_vendors_stock() {
+        for (nvidia, wine) in [(false, false), (false, true), (true, true)] {
+            assert!(!gather_wide(nvidia, wine));
+            assert_eq!(gather_groups(gather_wide(nvidia, wine)), GATHER_BASE_GROUPS);
+        }
+        assert_eq!(gather_wide(true, false), cfg!(target_os = "windows"));
+    }
+
+    #[test]
+    fn gather_shapes_cover_each_point_once() {
+        for (wide, threads) in [(false, (8, 8)), (true, (32, 2))] {
+            let groups = gather_groups(wide);
+            let mut writes = vec![0u8; 96 * 54];
+            for gy in 0..groups.1 { for gx in 0..groups.0 {
+                for y in 0..threads.1 { for x in 0..threads.0 {
+                    let (x, y) = (gx * threads.0 + x, gy * threads.1 + y);
+                    if x < 96 && y < 54 { writes[(y * 96 + x) as usize] += 1; }
+                }}
+            }}
+            assert!(writes.iter().all(|&n| n == 1));
+            assert_eq!(threads.0 * threads.1, 64, "LDS/group-index shape unchanged");
+        }
+    }
+
     /// The passes compile with the system's compiler and the host takes them.
     #[test]
     fn the_passes_build() {
@@ -977,10 +1023,12 @@ mod tests {
         ] {
             crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1")).expect(part);
         }
+        crate::host::compile(&format!("#define GATHER\n#define GATHER_WIDE\n{SOURCE}"), s!("gather"), s!("cs_5_1"))
+            .expect("wide gather");
         let Some(host) = host() else {
             return;
         };
-        make(&host.device, |bytes| host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes)).expect("the passes");
+        make(&host.device, gather_wide(host.is_discrete_nvidia(), crate::host::on_wine()), |bytes| host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes)).expect("the passes");
     }
 
     /// Dispatches every ambient compute pass on the live D3D12 host device to catch
@@ -1002,7 +1050,7 @@ mod tests {
         } else {
             None
         };
-        let pass = make(device, |bytes| host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes))
+        let pass = make(device, gather_wide(host.is_discrete_nvidia(), crate::host::on_wine()), |bytes| host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes))
             .expect("ambient passes");
 
         let make_tex = |dim: D3D12_RESOURCE_DIMENSION,
@@ -1168,7 +1216,7 @@ mod tests {
             list.Dispatch(4, 5, 1);
             buf_uav_barrier(&list, &pass.cells);
             list.SetPipelineState(&pass.gather);
-            list.Dispatch(12, 7, 1);
+            list.Dispatch(pass.gather_groups.0, pass.gather_groups.1, 1);
             buf_uav_barrier(&list, &pass.points);
             list.SetPipelineState(&pass.raise);
             list.Dispatch(8, 8, 1);
@@ -1222,7 +1270,7 @@ mod tests {
             list.Dispatch(4, 5, 1);
             buf_uav_barrier(&list, &pass.cells);
             list.SetPipelineState(&pass.gather);
-            list.Dispatch(12, 7, 1);
+            list.Dispatch(pass.gather_groups.0, pass.gather_groups.1, 1);
             buf_uav_barrier(&list, &pass.points);
             list.SetPipelineState(&pass.raise);
             list.Dispatch(8, 8, 1);
