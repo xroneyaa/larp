@@ -37,6 +37,7 @@ struct Scene {
     words: [u32; 13],
     width: u32,
     height: u32,
+    cells: Vec<[f32; 4]>,
 }
 
 impl Drop for Fixture {
@@ -239,7 +240,25 @@ impl Fixture {
         }
         let mut words = [0u32; 13];
         words[4] = 0.1f32.to_bits(); words[5] = 0.6f32.to_bits(); words[6] = width; words[7] = height;
-        Scene { _depth: depth, words, width, height }
+        Scene { _depth: depth, words, width, height, cells }
+    }
+
+    fn light_cells(&mut self, scene: &Scene, bright: impl Fn(u32, u32) -> bool) {
+        let mut cells = scene.cells.clone();
+        for y in 0..18 { for x in 0..32 {
+            let c = if bright(x, y) { 4.0f32 } else { 0.05f32 };
+            cells[(y * 32 + x) as usize] = [c, c, c, 1.0];
+        }}
+        let (upload, at) = self.host.upload_buffer(crate::hostmem::Pool::Diagnostics, CELL_BYTES)
+            .expect("coverage cells upload");
+        // SAFETY: the upload spans every initialized cell; it remains alive through finish().
+        unsafe { std::ptr::copy_nonoverlapping(cells.as_ptr().cast::<u8>(), at, CELL_BYTES as usize); }
+        self.begin();
+        transition(&self.list, &self.pass.cells, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: same-size buffers, correct copy states, no submissions in flight.
+        unsafe { self.list.CopyBufferRegion(&self.pass.cells, 0, &upload, 0, CELL_BYTES); }
+        transition(&self.list, &self.pass.cells, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        self.finish();
     }
 
     fn prepare(&self, scene: &Scene, which: usize) {
@@ -285,7 +304,6 @@ impl Fixture {
         let floats: Vec<_> = bytes.chunks_exact(4).map(|x| f32::from_ne_bytes(x.try_into().unwrap())).collect();
         assert!(floats.iter().all(|x| x.is_finite()), "NaN/Inf or an unwritten point");
         assert!(floats.chunks_exact(4).all(|v| v[3] > 0.0), "every point/channel has positive light");
-        assert!(floats.chunks_exact(4).any(|v| v[..3].iter().any(|x| x.abs() > 1e-6)), "nontrivial directional light");
         bytes
     }
 
@@ -317,6 +335,8 @@ fn compare_scenes(f: &mut Fixture) {
         for kind in 0..3 {
             let scene = f.scene(width, height, kind);
             let a = f.result(&scene, 0);
+            assert!(a.chunks_exact(16).any(|v| v[..12].chunks_exact(4)
+                .any(|x| f32::from_ne_bytes(x.try_into().unwrap()).abs() > 1e-6)), "nontrivial directional light");
             let b = f.result(&scene, 1);
             assert!(a == b, "gather mismatch {width}x{height} scene={kind}, first byte {:?}", a.iter().zip(&b).position(|(a,b)| a != b));
             assert!(a == f.result(&scene, 2), "production-selected PSO/dispatch mismatch {width}x{height} scene={kind}");
@@ -326,6 +346,36 @@ fn compare_scenes(f: &mut Fixture) {
         }
         assert!(hashes.windows(2).all(|p| p[0] != p[1]), "scenes must not collapse to one output");
     }
+}
+
+/// A lamp may enter on either side of the view. Every radiance column and
+/// row must contribute; a compiler-truncated unroll must not sample only the
+/// first four cells of each LDS tile (x=0..3, alternate rows).
+#[test]
+#[ignore = "manual D3D12 screen-light coverage regression; requires a supported host"]
+fn gather_responds_to_lights_across_entire_screen() {
+    let mut f = Fixture::new();
+    let scene = f.scene(848, 480, 0);
+    f.light_cells(&scene, |_, _| false);
+    let baseline = f.result(&scene, 2);
+    let center = (27 * 96 + 48) * 48;
+    let mean_at = |bytes: &[u8]| f32::from_ne_bytes(bytes[center + 12..center + 16].try_into().unwrap());
+    let dark = mean_at(&baseline);
+    assert!((dark - 0.05).abs() < 1e-5, "uniform positive-light control: {dark}");
+    let mut missing = Vec::new();
+    for column in 0..32 {
+        f.light_cells(&scene, |x, _| x == column);
+        let lit = mean_at(&f.result(&scene, 2));
+        println!("gather_coverage,column={column},baseline={dark:.8},lit={lit:.8}");
+        if lit <= dark + 1e-5 { missing.push(format!("column {column}")); }
+    }
+    for row in 0..18 {
+        f.light_cells(&scene, |_, y| y == row);
+        let lit = mean_at(&f.result(&scene, 2));
+        println!("gather_coverage,row={row},baseline={dark:.8},lit={lit:.8}");
+        if lit <= dark + 1e-5 { missing.push(format!("row {row}")); }
+    }
+    assert!(missing.is_empty(), "radiance cells ignored by production gather: {}", missing.join(", "));
 }
 
 #[test]

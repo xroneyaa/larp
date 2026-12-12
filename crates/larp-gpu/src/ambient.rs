@@ -16,9 +16,9 @@
 //! is worked out from the frame instead, so it follows the hour, the room and
 //! its lamps: the light the visible surfaces send out (the title keeps it for
 //! its own screen traces: `CS_CacheScreenSpaceRadiance`, the frame before) is
-//! averaged in 64x36 cells, and every point gets the mean of the cells
+//! averaged in 32x18 cells, and every point gets the mean of the cells
 //! weighted by the share of its surroundings they cover, as a directional
-//! value (first-order harmonics at 160x90 points, taken between them by
+//! value (first-order harmonics at 96x54 points, taken between them by
 //! depth). What it assumes: what is not on screen sends out what is (with a
 //! slow mean, so that turning into a dark corner is not black at once). No
 //! occlusion but the creases'.
@@ -40,7 +40,7 @@
 //! `LARP_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -368,7 +368,9 @@ void gather(uint3 at : SV_DispatchThreadID, uint gid : SV_GroupIndex) {
         gs_pos[gid] = cells[CELLS + 1 + idx];
         gs_lit[gid] = cells[idx].rgb;
         GroupMemoryBarrierWithGroupSync();
-        [unroll(4)]
+        // FXC treats unroll(4) as a four-iteration limit, not an unroll
+        // factor. Keep all cells instead of only the first four per tile.
+        [loop]
         for (uint j = 0; j < 64; j++) {
             float4 c = gs_pos[j];
             float3 L = gs_lit[j];
@@ -699,6 +701,10 @@ fn pass() -> Option<&'static Pass> {
     .as_ref()
 }
 
+fn take_role_log_sample(count: &AtomicU32) -> bool {
+    count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 2).then_some(n + 1)).is_ok()
+}
+
 /// Completes prior reads as well as writes before the shared cells/points are
 /// reused by another ambient role or frame. An image-only barrier cannot order
 /// a previous raise/reflect/air read against the next keep/place/gather write.
@@ -799,14 +805,11 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
         },
         (_, None) => return false,
     };
-    static SAID: Mutex<[u32; 5]> = Mutex::new([0; 5]);
-    {
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        let said = &mut said[role as usize];
-        if *said < 2 {
-            *said += 1;
-            tracing::info!(?role, width = of.Width, height = of.Height, depth = of.DepthOrArraySize, level, constant, "a stand-in for the indirect light");
-        }
+    // Only the first two observations per role are logged. Once saturated,
+    // a relaxed load replaces the old per-dispatch mutex on the recording path.
+    static SAID: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+    if take_role_log_sample(&SAID[role as usize]) {
+        tracing::info!(?role, width = of.Width, height = of.Height, depth = of.DepthOrArraySize, level, constant, "a stand-in for the indirect light");
     }
     let Some(host) = host() else {
         return false;
@@ -982,6 +985,24 @@ mod tests {
         assert_eq!(depth_read(DXGI_FORMAT_R32G8X24_TYPELESS), Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS));
         assert_eq!(depth_read(DXGI_FORMAT_R24G8_TYPELESS), Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS));
         assert_eq!(depth_read(DXGI_FORMAT_R11G11B10_FLOAT), None);
+    }
+
+    #[test]
+    fn role_logging_saturates_at_two_without_serializing_later_dispatches() {
+        let count = AtomicU32::new(0);
+        let logged = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    for _ in 0..128 {
+                        if take_role_log_sample(&count) { logged.fetch_add(1, Ordering::Relaxed); }
+                    }
+                });
+            }
+        });
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        assert_eq!(logged.load(Ordering::Relaxed), 2);
+        assert!(!take_role_log_sample(&count));
     }
 
     #[test]
