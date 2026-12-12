@@ -6238,7 +6238,7 @@ impl State {
             return ran;
         }
         list.end_mesh_runs();
-        if !b.prepare_indirect(list, records, count, stride, max, e.emu.max_primitives, cap) {
+        if !b.prepare_indirect(list, records, count, stride, max, e.emu.max_primitives, cap, e.map_param.is_some()) {
             why("mesh emulation: records or count not on 4 bytes");
             return false;
         }

@@ -436,6 +436,28 @@ fn prep(
     }
 }
 
+/// The production PREP root constants. Slot mapping is needed only when a
+/// multi-record dispatch's compute shader actually reads its per-record GroupID.
+#[allow(clippy::too_many_arguments)]
+fn prep_constants(
+    stride: u32,
+    at: u64,
+    count_at: Option<u64>,
+    max: u32,
+    max_primitives: u32,
+    group_cap: u32,
+    reads_group_id: bool,
+) -> Option<[u32; 8]> {
+    if stride % 4 != 0 || at % 4 != 0 || count_at.is_some_and(|at| at % 4 != 0) {
+        return None;
+    }
+    Some([
+        stride / 4, max, max_primitives, group_cap,
+        u32::from(count_at.is_some()), u32::from(max > 1 && reads_group_id),
+        (at / 4) as u32, count_at.map_or(0, |at| (at / 4) as u32),
+    ])
+}
+
 impl Buffers {
     /// The groups whose slices fit in the output at once (before the region table).
     pub(crate) fn group_cap(&self, group_bytes: u32) -> u32 {
@@ -504,20 +526,11 @@ impl Buffers {
         max: u32,
         max_primitives: u32,
         group_cap: u32,
+        reads_group_id: bool,
     ) -> bool {
-        if stride % 4 != 0 || at % 4 != 0 || count.is_some_and(|(_, c)| c % 4 != 0) {
+        let Some(constants) = prep_constants(stride, at, count.map(|(_, at)| at), max, max_primitives, group_cap, reads_group_id) else {
             return false;
-        }
-        let constants = [
-            stride / 4,
-            max,
-            max_primitives,
-            group_cap,
-            u32::from(count.is_some()),
-            u32::from(max > 1),
-            (at / 4) as u32,
-            count.map_or(0, |(_, c)| (c / 4) as u32),
-        ];
+        };
         let l = &list.list;
         // SAFETY: an open list; the title's buffers are kept by the caller's list, ours live
         // as long as the process.
@@ -619,9 +632,31 @@ impl Buffers {
 }
 
 #[cfg(test)]
+mod gpu_tests;
+
+#[cfg(test)]
 mod tests {
-    use super::buffer_mb_override;
+    use super::{buffer_mb_override, prep_constants};
     use std::ffi::OsStr;
+
+    #[test]
+    fn mesh_prep_constants_only_map_multi_record_shaders_reading_group_id() {
+        for max in [0, 1, 2, 17] {
+            for count in [None, Some(20)] {
+                for reads_group_id in [false, true] {
+                    let words = prep_constants(16, 12, count, max, 7, 65_535, reads_group_id).unwrap();
+                    assert_eq!(words, [4, max, 7, 65_535, u32::from(count.is_some()),
+                        u32::from(max > 1 && reads_group_id), 3, if count.is_some() { 5 } else { 0 }]);
+                    let mut old = prep_constants(16, 12, count, max, 7, 65_535, true).unwrap();
+                    old[5] = words[5];
+                    assert_eq!(old, words, "all non-map constants must remain unchanged");
+                }
+            }
+        }
+        assert!(prep_constants(13, 0, None, 2, 7, 9, false).is_none());
+        assert!(prep_constants(16, 2, None, 2, 7, 9, false).is_none());
+        assert!(prep_constants(16, 0, Some(2), 2, 7, 9, false).is_none());
+    }
 
     #[test]
     fn mesh_buffer_mb_override_parses_and_clamps() {
